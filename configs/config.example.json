@@ -1,0 +1,102 @@
+{
+  "server": {
+    "worker_id": "compass-worker-hk-01",
+    "namespace": "minecraft",
+    "poll_interval": "10m",
+    "http_listen": ":8080",
+    "http_serve_dir": "./data/output/local-http"
+  },
+  "storage": {
+    "cache_dir": "./data/cache",
+    "state_file": "./data/state.json"
+  },
+  "protocols": {
+    "enabled": [
+      "v010"
+    ]
+  },
+  "mojang": {
+    "manifest_url": "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json",
+    "concurrency": 16,
+    "request_timeout": "60s",
+    "max_files_per_version": 0,
+    "whitelist": {
+      "allow_types": [
+        "release"
+      ],
+      "major_versions": [
+        "1.21"
+      ],
+      "exact_versions": [],
+      "max_major_groups": 2,
+      "max_versions_per_major": 2
+    }
+  },
+  "packer": {
+    "piece_length": 16384,
+    "created_by": "NodeStone Packer v2",
+    "ns_schemes": [
+      "https://"
+    ],
+    "ns_mirrors": {
+      "libraries.minecraft.net": [
+        "https://bmclapi2.bangbang93.com/maven"
+      ],
+      "piston-data.mojang.com": [
+        "https://bmclapi2.bangbang93.com"
+      ],
+      "piston-meta.mojang.com": [
+        "https://bmclapi2.bangbang93.com"
+      ],
+      "resources.download.minecraft.net": [
+        "https://bmclapi2.bangbang93.com/assets"
+      ]
+    },
+    "trackers": [
+      "https://tracker.nodestone.io/announce"
+    ],
+    "webseed_urls": []
+  },
+  "minisign": {
+    "private_key_path": "./data/keys/minisign.key",
+    "auto_generate": true
+  },
+  "buckets": [
+    {
+      "name": "local-http",
+      "type": "local",
+      "enabled": true,
+      "local_dir": "./data/output/local-http",
+      "public_base_url": "http://127.0.0.1:8080",
+      "inline_torrent": false
+    },
+    {
+      "name": "r2-mirror",
+      "type": "s3",
+      "enabled": false,
+      "endpoint": "https://<account_id>.r2.cloudflarestorage.com",
+      "region": "auto",
+      "bucket": "nodestone-compass",
+      "prefix": "",
+      "access_key_env": "R2_ACCESS_KEY",
+      "secret_key_env": "R2_SECRET_KEY",
+      "force_path_style": true,
+      "public_base_url": "https://compass-r2.example.com",
+      "inline_torrent": false
+    },
+    {
+      "name": "s3-mirror-2",
+      "type": "s3",
+      "enabled": false,
+      "endpoint": "https://s3.us-east-1.amazonaws.com",
+      "region": "us-east-1",
+      "bucket": "nodestone-compass-us",
+      "prefix": "",
+      "access_key_env": "S3_ACCESS_KEY",
+      "secret_key_env": "S3_SECRET_KEY",
+      "force_path_style": false,
+      "public_base_url": "https://compass-us.example.com",
+      "inline_torrent": false
+    }
+  ]
+}

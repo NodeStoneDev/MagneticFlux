@@ -1,0 +1,462 @@
+package mojang
+
+import (
+	"context"
+	"crypto/sha1"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/NodeStoneDev/magneticflux/internal/norm"
+)
+
+const DefaultUserAgent = "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
+
+// DownloadItem represents a single official Mojang file to be cached locally and included in a major torrent.
+type DownloadItem struct {
+	NormalizedURL string   // RFC 3986 normalized official URL
+	Segments      []string // Unescaped path segments: [host, seg1, seg2, ...]
+	RelKey        string   // strings.Join(Segments, "/")
+	LocalPath     string   // <cache_dir>/files/<host>/<seg1>/<seg2>...
+	ExpectedSHA1  string   // Optional 40-char hex SHA-1 from Mojang metadata
+	ExpectedSize  int64    // Optional expected byte size (>0 if known)
+	IsEntryFile   bool     // True if this file is <version>.json or <asset_index>.json (included in nsci.raw_kv)
+}
+
+// VersionPackageJSON represents the fields of Mojang's `<version>.json` needed for full client packaging.
+type VersionPackageJSON struct {
+	ID         string `json:"id"`
+	AssetIndex struct {
+		ID        string `json:"id"`
+		SHA1      string `json:"sha1"`
+		Size      int64  `json:"size"`
+		TotalSize int64  `json:"totalSize"`
+		URL       string `json:"url"`
+	} `json:"assetIndex"`
+	Downloads struct {
+		Client struct {
+			SHA1 string `json:"sha1"`
+			Size int64  `json:"size"`
+			URL  string `json:"url"`
+		} `json:"client"`
+	} `json:"downloads"`
+	Libraries []struct {
+		Name      string `json:"name"`
+		Downloads struct {
+			Artifact *struct {
+				Path string `json:"path"`
+				SHA1 string `json:"sha1"`
+				Size int64  `json:"size"`
+				URL  string `json:"url"`
+			} `json:"artifact"`
+			Classifiers map[string]struct {
+				Path string `json:"path"`
+				SHA1 string `json:"sha1"`
+				Size int64  `json:"size"`
+				URL  string `json:"url"`
+			} `json:"classifiers"`
+		} `json:"downloads"`
+	} `json:"libraries"`
+}
+
+// AssetIndexJSON represents Mojang's `<asset_index>.json`.
+type AssetIndexJSON struct {
+	Objects map[string]struct {
+		Hash string `json:"hash"` // 40-char SHA-1 hex
+		Size int64  `json:"size"`
+	} `json:"objects"`
+}
+
+type Engine struct {
+	client         *http.Client
+	cacheFilesDir  string
+	concurrency    int
+	maxFilesPerVer int
+	assetsBaseURL  string // Default "https://resources.download.minecraft.net"
+}
+
+func NewEngine(cacheDir string, concurrency int, timeout time.Duration, maxFilesPerVer int) *Engine {
+	if concurrency <= 0 {
+		concurrency = 8
+	}
+	if timeout <= 0 {
+		timeout = 60 * time.Second
+	}
+	return &Engine{
+		client: &http.Client{
+			Timeout: timeout,
+		},
+		cacheFilesDir:  filepath.Join(cacheDir, "files"),
+		concurrency:    concurrency,
+		maxFilesPerVer: maxFilesPerVer,
+		assetsBaseURL:  "https://resources.download.minecraft.net",
+	}
+}
+
+func (e *Engine) SetAssetsBaseURL(baseURL string) {
+	e.assetsBaseURL = strings.TrimRight(baseURL, "/")
+}
+
+// FetchRaw downloads a URL in memory (used for version_manifest_v2.json).
+func (e *Engine) FetchRaw(ctx context.Context, rawURL string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", DefaultUserAgent)
+
+	resp, err := e.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("GET %s returned status %d", rawURL, resp.StatusCode)
+	}
+	return io.ReadAll(resp.Body)
+}
+
+// localSegment converts an unescaped URL path segment into a safe local filesystem name.
+// Only the first segment (the normalized host[:port]) can contain characters that are illegal
+// in Windows path components, most notably the ':' separating host and port. Escaping only
+// affects the on-disk cache path; Segments and RelKey keep the original form because they are
+// used as the BT v2 `file tree` keys and as the file Merkle cache keys.
+func localSegment(seg string) string {
+	if !strings.ContainsAny(seg, ":") {
+		return seg
+	}
+	return strings.ReplaceAll(seg, ":", "_")
+}
+
+// BuildDownloadItem normalizes rawURL and maps it to the local persistent file cache `<cache_dir>/files/<host>/<unescaped_path>`.
+func (e *Engine) BuildDownloadItem(rawURL, expectedSHA1 string, expectedSize int64, isEntry bool) (*DownloadItem, error) {
+	normURL, segs, err := norm.NormalizeURL(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	relKey := strings.Join(segs, "/")
+	localElem := make([]string, 0, len(segs)+1)
+	localElem = append(localElem, e.cacheFilesDir, localSegment(segs[0]))
+	localElem = append(localElem, segs[1:]...)
+	localPath := filepath.Join(localElem...)
+	return &DownloadItem{
+		NormalizedURL: normURL,
+		Segments:      segs,
+		RelKey:        relKey,
+		LocalPath:     localPath,
+		ExpectedSHA1:  strings.ToLower(strings.TrimSpace(expectedSHA1)),
+		ExpectedSize:  expectedSize,
+		IsEntryFile:   isEntry,
+	}, nil
+}
+
+// EnsureDownloaded downloads the item only if it is not already present and valid in the local cache directory.
+// Downloaded files are permanently kept on disk for reuse across versions and incremental re-packs.
+func (e *Engine) EnsureDownloaded(ctx context.Context, item *DownloadItem) error {
+	if isLocalFileValid(item.LocalPath, item.ExpectedSHA1, item.ExpectedSize) {
+		return nil
+	}
+
+	if err := os.MkdirAll(filepath.Dir(item.LocalPath), 0o755); err != nil {
+		return fmt.Errorf("mkdir for %s: %w", item.LocalPath, err)
+	}
+
+	var lastErr error
+	for attempt := 1; attempt <= 3; attempt++ {
+		if err := e.downloadOnce(ctx, item); err != nil {
+			lastErr = err
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Duration(attempt) * 300 * time.Millisecond):
+			}
+			continue
+		}
+		return nil
+	}
+	return fmt.Errorf("download %s failed after 3 attempts: %w", item.NormalizedURL, lastErr)
+}
+
+func (e *Engine) downloadOnce(ctx context.Context, item *DownloadItem) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, item.NormalizedURL, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("User-Agent", DefaultUserAgent)
+
+	resp, err := e.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("HTTP %d from %s", resp.StatusCode, item.NormalizedURL)
+	}
+
+	tmpPath := fmt.Sprintf("%s.tmp.%d", item.LocalPath, time.Now().UnixNano())
+	f, err := os.Create(tmpPath)
+	if err != nil {
+		return err
+	}
+
+	h := sha1.New()
+	w := io.MultiWriter(f, h)
+	written, copyErr := io.Copy(w, resp.Body)
+	closeErr := f.Close()
+	if copyErr != nil {
+		_ = os.Remove(tmpPath)
+		return copyErr
+	}
+	if closeErr != nil {
+		_ = os.Remove(tmpPath)
+		return closeErr
+	}
+
+	if item.ExpectedSize > 0 && written != item.ExpectedSize {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("size mismatch for %s: got %d, want %d", item.NormalizedURL, written, item.ExpectedSize)
+	}
+	if item.ExpectedSHA1 != "" {
+		gotSHA1 := hex.EncodeToString(h.Sum(nil))
+		if !strings.EqualFold(gotSHA1, item.ExpectedSHA1) {
+			_ = os.Remove(tmpPath)
+			return fmt.Errorf("sha1 mismatch for %s: got %s, want %s", item.NormalizedURL, gotSHA1, item.ExpectedSHA1)
+		}
+	}
+
+	if err := os.Rename(tmpPath, item.LocalPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
+}
+
+func isLocalFileValid(localPath, expectedSHA1 string, expectedSize int64) bool {
+	st, err := os.Stat(localPath)
+	if err != nil || st.IsDir() {
+		return false
+	}
+	if expectedSize > 0 && st.Size() != expectedSize {
+		return false
+	}
+	if expectedSHA1 == "" {
+		return st.Size() > 0
+	}
+	f, err := os.Open(localPath)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+
+	h := sha1.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return false
+	}
+	return strings.EqualFold(hex.EncodeToString(h.Sum(nil)), expectedSHA1)
+}
+
+// ResolveAndDownloadMajorGroup resolves all files (<version>.json, <asset_index>.json, client.jar, libraries, assets/objects)
+// for every minor version in a MajorVersionGroup, downloads any missing files to the local cache pool,
+// and returns the deduplicated list of DownloadItems sorted by RelKey.
+func (e *Engine) ResolveAndDownloadMajorGroup(ctx context.Context, group MajorVersionGroup) ([]*DownloadItem, error) {
+	itemsByRelKey := make(map[string]*DownloadItem)
+
+	addItem := func(item *DownloadItem) {
+		if existing, ok := itemsByRelKey[item.RelKey]; ok {
+			if item.IsEntryFile {
+				existing.IsEntryFile = true
+			}
+			return
+		}
+		itemsByRelKey[item.RelKey] = item
+	}
+
+	for _, verEntry := range group.Versions {
+		// 1. Download and parse `<version>.json` (Entry File)
+		verItem, err := e.BuildDownloadItem(verEntry.URL, verEntry.SHA1, 0, true)
+		if err != nil {
+			return nil, fmt.Errorf("build version item %s: %w", verEntry.ID, err)
+		}
+		if err := e.EnsureDownloaded(ctx, verItem); err != nil {
+			return nil, fmt.Errorf("download version json %s: %w", verEntry.ID, err)
+		}
+		addItem(verItem)
+
+		verBytes, err := os.ReadFile(verItem.LocalPath)
+		if err != nil {
+			return nil, err
+		}
+		var verPkg VersionPackageJSON
+		if err := json.Unmarshal(verBytes, &verPkg); err != nil {
+			return nil, fmt.Errorf("parse version json %s: %w", verEntry.ID, err)
+		}
+
+		// 2. Download and parse `<asset_index>.json` (Entry File)
+		if verPkg.AssetIndex.URL != "" {
+			assetIdxItem, err := e.BuildDownloadItem(verPkg.AssetIndex.URL, verPkg.AssetIndex.SHA1, verPkg.AssetIndex.Size, true)
+			if err != nil {
+				return nil, fmt.Errorf("build asset index item for %s: %w", verEntry.ID, err)
+			}
+			if err := e.EnsureDownloaded(ctx, assetIdxItem); err != nil {
+				return nil, fmt.Errorf("download asset index for %s: %w", verEntry.ID, err)
+			}
+			addItem(assetIdxItem)
+
+			assetIdxBytes, err := os.ReadFile(assetIdxItem.LocalPath)
+			if err != nil {
+				return nil, err
+			}
+			var assetIdx AssetIndexJSON
+			if err := json.Unmarshal(assetIdxBytes, &assetIdx); err != nil {
+				return nil, fmt.Errorf("parse asset index for %s: %w", verEntry.ID, err)
+			}
+
+			// Sort object keys for deterministic ordering
+			objKeys := make([]string, 0, len(assetIdx.Objects))
+			for k := range assetIdx.Objects {
+				objKeys = append(objKeys, k)
+			}
+			sort.Strings(objKeys)
+
+			fileCount := 0
+			for _, k := range objKeys {
+				obj := assetIdx.Objects[k]
+				if len(obj.Hash) < 2 {
+					continue
+				}
+				if e.maxFilesPerVer > 0 && fileCount >= e.maxFilesPerVer {
+					break
+				}
+				objURL := fmt.Sprintf("%s/%s/%s", e.assetsBaseURL, obj.Hash[:2], obj.Hash)
+				objItem, err := e.BuildDownloadItem(objURL, obj.Hash, obj.Size, false)
+				if err != nil {
+					return nil, err
+				}
+				addItem(objItem)
+				fileCount++
+			}
+		}
+
+		// 3. Add `client.jar`
+		if verPkg.Downloads.Client.URL != "" {
+			clientItem, err := e.BuildDownloadItem(
+				verPkg.Downloads.Client.URL,
+				verPkg.Downloads.Client.SHA1,
+				verPkg.Downloads.Client.Size,
+				false,
+			)
+			if err != nil {
+				return nil, err
+			}
+			addItem(clientItem)
+		}
+
+		// 4. Add `libraries` (artifacts and classifiers)
+		libCount := 0
+		for _, lib := range verPkg.Libraries {
+			if e.maxFilesPerVer > 0 && libCount >= e.maxFilesPerVer {
+				break
+			}
+			if art := lib.Downloads.Artifact; art != nil && art.URL != "" {
+				libItem, err := e.BuildDownloadItem(art.URL, art.SHA1, art.Size, false)
+				if err != nil {
+					return nil, err
+				}
+				addItem(libItem)
+				libCount++
+			}
+			if len(lib.Downloads.Classifiers) > 0 {
+				clsKeys := make([]string, 0, len(lib.Downloads.Classifiers))
+				for ck := range lib.Downloads.Classifiers {
+					clsKeys = append(clsKeys, ck)
+				}
+				sort.Strings(clsKeys)
+				for _, ck := range clsKeys {
+					cls := lib.Downloads.Classifiers[ck]
+					if cls.URL == "" {
+						continue
+					}
+					if e.maxFilesPerVer > 0 && libCount >= e.maxFilesPerVer {
+						break
+					}
+					clsItem, err := e.BuildDownloadItem(cls.URL, cls.SHA1, cls.Size, false)
+					if err != nil {
+						return nil, err
+					}
+					addItem(clsItem)
+					libCount++
+				}
+			}
+		}
+	}
+
+	// Sort all items deterministically by RelKey
+	allItems := make([]*DownloadItem, 0, len(itemsByRelKey))
+	for _, it := range itemsByRelKey {
+		allItems = append(allItems, it)
+	}
+	sort.Slice(allItems, func(i, j int) bool {
+		return allItems[i].RelKey < allItems[j].RelKey
+	})
+
+	// Download all items concurrently via worker pool
+	if err := e.downloadBatch(ctx, allItems); err != nil {
+		return nil, err
+	}
+
+	return allItems, nil
+}
+
+func (e *Engine) downloadBatch(ctx context.Context, items []*DownloadItem) error {
+	if len(items) == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	ch := make(chan *DownloadItem, len(items))
+	for _, it := range items {
+		ch <- it
+	}
+	close(ch)
+
+	workers := e.concurrency
+	if workers > len(items) {
+		workers = len(items)
+	}
+
+	var wg sync.WaitGroup
+	var firstErr error
+	var errOnce sync.Once
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for it := range ch {
+				if ctx.Err() != nil {
+					return
+				}
+				if err := e.EnsureDownloaded(ctx, it); err != nil {
+					errOnce.Do(func() {
+						firstErr = err
+						cancel()
+					})
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return firstErr
+}

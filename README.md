@@ -1,0 +1,88 @@
+# MagneticFlux
+
+A Compass Provider —— 基于 [NodeStone Compass Protocol (NCP)](https://github.com/NodeStoneDev/Compass) 规范开发的 Go 语言 Provider 服务端实现。
+
+## 核心特性
+
+1. **Mojang 官方源定时轮询与多维版本白名单**：
+   * 轮询 `version_manifest_v2.json`，支持按版本类型（`allow_types`）、大版本前缀（`major_versions`，自动归并为 `minecraft-<major>-full`）、精确小版本（`exact_versions`）以及每个大版本最多打包数量（`max_versions_per_major`）控制打包规模。
+   * 仅当白名单内有尚未合包的新版本时才触发下载与重新合包。
+2. **本地文件池永久留存与跨版本复用**：
+   * 所有从 Mojang 下载的 `<version>.json`、`<asset_index>.json`、`client.jar`、`libraries` 与 `assets/objects` 均按 RFC 3986 Section 6.2.2 规范化后的 `<cache_dir>/files/<host>/<unescaped_path>` 目录层级保存在本地磁盘。
+   * 同一大版本下不同小版本共享的 95% 以上库和资源文件无需重复下载，且在 `state.json` 中缓存每个本地文件的 BEP-52 Merkle 哈希结果，增量重打大版本种子仅需数秒。
+3. **BitTorrent v2 (BEP-52) 标准种子打包 (`internal/packer`)**：
+   * 支持通过配置项 `packer.piece_length` 自定义分块大小（2 的幂次且 `>= 16384`，如 `16384`、`65536`、`262144`）。
+   * 严格按字节序生成 Bencode，自动在 `info` 字典内注入 `ns-schemes` 与 `ns-mirrors`（如 BMCLAPI 镜像源 WebSeed 映射），顶层生成 `piece layers`。
+4. **多 NCP 协议版本模块化架构 (`internal/protocol`)**：
+   * 通过 `VersionBuilder` 接口抽象不同协议版本，目前内置 `/v010`（`nscl/v0.10`），可在配置 `protocols.enabled` 中启用。
+5. **多存储桶（Multi-Bucket）差异化 NSCL 生成、Minisign 签名与分发 (`internal/publisher`)**：
+   * 支持 `local`（本地输出文件夹 HTTP Delivery，配套内置可选 HTTP 静态服务器或对接外部 Nginx/Caddy）与 `s3`（AWS Signature V4，兼容 Cloudflare R2、AWS S3、阿里云 OSS、腾讯云 COS、MinIO）。
+   * **每个桶拥有独立的 `public_base_url`**：服务端为每个桶分别渲染包含该桶专属 `delivery.url` 的 `latest.json`，并分别执行 Ed25519 Minisign 签名生成对应的 `latest.json.minisig`。
+   * 严格遵循「先输出/上传 `.torrent` 种子文件，后原子更新 `latest.json` 与 `latest.json.minisig`」的发布顺序。
+
+---
+
+## 目录结构
+
+```text
+
+├── cmd/provider/main.go            # CLI 入口、定时轮询守护进程与内置 HTTP Delivery 服务
+├── configs/config.example.json     # 完整配置文件模板
+├── internal/
+│   ├── config/                     # 配置结构体加载与校验
+│   ├── mojang/                     # Mojang 轮询、白名单过滤、依赖解析与并发缓存下载引擎
+│   ├── norm/                       # RFC 3986 URL 规范化与 NSFID (url:<Base64> / sha256:<Hex>) 编码
+│   ├── packer/                     # BitTorrent v2 (BEP-52) Merkle 树、Bencode 与种子构建器
+│   ├── protocol/                   # 多协议版本模块化接口 (/v010 ...)
+│   │   ├── v010/                   # NCP v0.10.0 实现
+│   ├── publisher/                  # 多存储桶差异化发布驱动 (Local Directory + S3 V4)
+│   ├── service/                    # 轮询-下载-打包-签名-多桶分发全链路编排服务
+│   ├── signer/                     # 纯 Go Minisign 密钥生成、签名与验签实现
+│   └── state/                      # 本地持久化状态与文件 Merkle 缓存管理
+├── Dockerfile                      # 多阶段构建 Docker 镜像
+└── docker-compose.yml              # Docker Compose 一键部署编排
+```
+
+---
+
+## Docker 部署指南
+
+### 1. 准备配置文件
+
+```bash
+cp configs/config.example.json configs/config.json
+# 按需修改 configs/config.json 中的 whitelist、piece_length 以及 buckets 的 public_base_url
+```
+
+### 2. 启动容器
+
+```bash
+docker compose up -d --build
+```
+
+* 初次启动时，若 `./data/keys/minisign.key` 不存在且 `auto_generate: true`，服务端会自动生成一对 Minisign 密钥并将公钥保存在 `./data/keys/minisign.key.pub`（同时在容器启动日志中打印 `RW...` 公钥字符串，供客户端配置 `provider.minisign_keys`）。
+* 本地输出文件夹默认挂载在 `./data/output/local-http`，内置 HTTP 服务默认监听 `:8080`：
+  * 清单地址：`http://<your-host>:8080/v010/minecraft/latest.json`
+  * 签名地址：`http://<your-host>:8080/v010/minecraft/latest.json.minisig`
+  * 种子目录：`http://<your-host>:8080/v010/minecraft/torrents/<torrenthash>.torrent`
+
+---
+
+## 本地编译与命令行参数
+
+```bash
+# 运行全部单元测试与端到端测试
+go test -v ./...
+
+# 编译二进制文件
+go build -o magneticflux ./cmd/provider
+
+# 手动生成一对新的 Minisign 密钥
+./magneticflux -keygen ./data/keys/minisign.key
+
+# 单次执行一轮轮询、打包、签名与发布后退出（适合 Cron 或 CI 调试）
+./magneticflux -config ./configs/config.example.json -once
+
+# 常驻守护进程运行
+./magneticflux -config ./configs/config.example.json
+```
