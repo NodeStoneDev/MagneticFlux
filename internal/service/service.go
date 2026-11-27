@@ -98,6 +98,12 @@ func (s *ProviderService) SetAssetsBaseURL(url string) {
 	s.engine.SetAssetsBaseURL(url)
 }
 
+// SetAllowPrivateEgress lets downloads reach non-public addresses. Tests only; production
+// deployments must keep the egress guard enabled.
+func (s *ProviderService) SetAllowPrivateEgress(allow bool) {
+	s.engine.SetAllowPrivateEgress(allow)
+}
+
 // SyncOnce executes a single poll-pack-sign-publish cycle.
 // It returns (updated bool, revision int64, err error).
 func (s *ProviderService) SyncOnce(ctx context.Context, forcePublish bool) (bool, int64, error) {
@@ -144,7 +150,7 @@ func (s *ProviderService) SyncOnce(ctx context.Context, forcePublish bool) (bool
 			tBytes, readErr := os.ReadFile(cachedRec.TorrentLocalPath)
 			if readErr == nil && len(tBytes) > 0 {
 				log.Printf("[Packer] Major group %s (%s) is up-to-date (versions=%v, hash=%s), reusing cached torrent",
-					grp.Major, grp.TorrentName, cachedRec.PackedVersions, cachedRec.InfoHashV2[:12])
+					grp.Major, grp.TorrentName, cachedRec.PackedVersions, shortHash(cachedRec.InfoHashV2))
 				majorArtifacts = append(majorArtifacts, protocol.TorrentArtifact{
 					Major:        grp.Major,
 					Name:         cachedRec.TorrentName,
@@ -202,7 +208,7 @@ func (s *ProviderService) SyncOnce(ctx context.Context, forcePublish bool) (bool
 		}
 
 		torrentLocalPath := filepath.Join(torrentsCacheDir, built.InfoHashV2+".torrent")
-		if err := os.WriteFile(torrentLocalPath, built.TorrentBytes, 0o644); err != nil {
+		if err := writeFileAtomic(torrentLocalPath, built.TorrentBytes, 0o644); err != nil {
 			return false, s.store.Revision(), fmt.Errorf("save cached torrent %s: %w", torrentLocalPath, err)
 		}
 
@@ -232,7 +238,9 @@ func (s *ProviderService) SyncOnce(ctx context.Context, forcePublish bool) (bool
 		anyGroupRepacked = true
 	}
 
-	_ = s.store.PruneMajorGroups(activeMajors)
+	if err := s.store.PruneMajorGroups(activeMajors); err != nil {
+		log.Printf("[Packer] WARNING: failed to prune stale major groups: %v", err)
+	}
 
 	if !anyGroupRepacked && !forcePublish && s.store.Revision() > 0 {
 		log.Printf("[Poller] No new unpacked versions in whitelist (current revision=%d). Skipping publish.", s.store.Revision())
@@ -275,4 +283,42 @@ func (s *ProviderService) SyncOnce(ctx context.Context, forcePublish bool) (bool
 func sha256SumHex(data []byte) string {
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
+}
+
+// shortHash renders an infohash for logs without assuming it has any particular length: a
+// poisoned or half-written state file could otherwise panic the whole poll cycle.
+func shortHash(sum string) string {
+	if len(sum) <= 12 {
+		return sum
+	}
+	return sum[:12]
+}
+
+// writeFileAtomic writes data to path via a unique temporary file, fsyncs it and renames it into
+// place, so a crash or a concurrent reader never observes a truncated file.
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	tmpPath := fmt.Sprintf("%s.tmp.%d.%d", path, os.Getpid(), time.Now().UnixNano())
+	f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }

@@ -4,13 +4,22 @@ import (
 	"encoding/base64"
 	"fmt"
 	"net/url"
-	"path"
 	"strings"
 )
+
+// maxSegments bounds the depth of a normalized URL (host + path segments). Every Mojang
+// artifact URL is at most a handful of segments deep; a hard cap keeps the derived BT v2
+// `file tree` shallow enough for any client and for the bencode encoder.
+const maxSegments = 64
 
 // NormalizeURL performs RFC 3986 Section 6.2.2 Syntax-Based Normalization
 // and extracts the normalized URL along with the unescaped file tree segments:
 // [host[:port], seg1, seg2, ...]
+//
+// The path is unescaped *before* dot-segment removal, and each decoded segment is then
+// validated. Doing it in the other order let "%2e%2e", "..%2f" and "%5c" slip through the
+// dot-segment filter and end up as real ".." / separator characters in the file tree, which
+// escaped the download cache directory when joined onto a local path.
 func NormalizeURL(rawURL string) (normalizedURL string, segments []string, err error) {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
@@ -22,61 +31,118 @@ func NormalizeURL(rawURL string) (normalizedURL string, segments []string, err e
 	if u.RawQuery != "" {
 		return "", nil, fmt.Errorf("query string is not supported in NCP URL %q", rawURL)
 	}
+	// Userinfo and fragments are not part of an NCP origin URL. They used to be dropped
+	// silently, which folded two different URLs onto one NSFID; reject them instead.
+	if u.User != nil {
+		return "", nil, fmt.Errorf("userinfo is not supported in NCP URL %q", rawURL)
+	}
+	if u.Fragment != "" || u.RawFragment != "" {
+		return "", nil, fmt.Errorf("fragment is not supported in NCP URL %q", rawURL)
+	}
 
 	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", nil, fmt.Errorf("unsupported scheme %q in %q", scheme, rawURL)
+	}
+
 	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return "", nil, fmt.Errorf("missing host in %q", rawURL)
+	}
+	// The host becomes segments[0], i.e. the first file tree level and a real directory name in
+	// the cache, so it is subject to the same rules as a path segment: "https://../x" used to
+	// yield a literal ".." host.
+	if err := validateSegment(host); err != nil {
+		return "", nil, fmt.Errorf("url %q: invalid host: %w", rawURL, err)
+	}
 	port := u.Port()
 	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
 		port = ""
 	}
-	hostPort := host
+	// Re-bracket IPv6 literals: url.Hostname() strips the brackets, and joining the bare
+	// address with a port would produce an unparseable "host:port" such as "::1:8080".
+	authority := host
+	if strings.Contains(host, ":") {
+		authority = "[" + host + "]"
+	}
 	if port != "" {
-		hostPort = host + ":" + port
+		authority += ":" + port
 	}
 
-	// Split raw path, unescape each segment (RFC 3986 6.2.2.2 Percent-Encoding Normalization)
-	// and apply dot-segment removal (RFC 3986 6.2.2.3 Path Segment Normalization).
 	escapedPath := u.EscapedPath()
 	if escapedPath == "" {
 		escapedPath = "/"
 	}
-	rawParts := strings.Split(escapedPath, "/")
-	var unescapedParts []string
-	for _, p := range rawParts {
-		if p == "" || p == "." {
-			continue
+
+	// Split first, then unescape each segment once, then apply RFC 3986 6.2.2.3
+	// path-segment normalization on the *decoded* values.
+	var parts []string
+	for _, rawPart := range strings.Split(escapedPath, "/") {
+		dec, err := url.PathUnescape(rawPart)
+		if err != nil {
+			return "", nil, fmt.Errorf("unescape path segment %q: %w", rawPart, err)
 		}
-		if p == ".." {
-			if len(unescapedParts) > 0 {
-				unescapedParts = unescapedParts[:len(unescapedParts)-1]
+		switch dec {
+		case "":
+			continue
+		case ".":
+			continue
+		case "..":
+			if len(parts) > 0 {
+				parts = parts[:len(parts)-1]
 			}
 			continue
 		}
-		dec, err := url.PathUnescape(p)
-		if err != nil {
-			return "", nil, fmt.Errorf("unescape path segment %q: %w", p, err)
+		if err := validateSegment(dec); err != nil {
+			return "", nil, fmt.Errorf("url %q: %w", rawURL, err)
 		}
-		unescapedParts = append(unescapedParts, dec)
+		parts = append(parts, dec)
+		if len(parts) > maxSegments {
+			return "", nil, fmt.Errorf("url %q has more than %d path segments", rawURL, maxSegments)
+		}
 	}
 
-	if len(unescapedParts) == 0 {
+	if len(parts) == 0 {
 		return "", nil, fmt.Errorf("url %q has empty file path", rawURL)
 	}
 
 	// Re-encode each segment per RFC 3986 unreserved characters: ALPHA / DIGIT / "-" / "." / "_" / "~"
-	encodedParts := make([]string, len(unescapedParts))
-	for i, seg := range unescapedParts {
+	encodedParts := make([]string, len(parts))
+	for i, seg := range parts {
 		encodedParts[i] = EncodeRFC3986Segment(seg)
 	}
 
-	cleanEncodedPath := path.Clean("/" + strings.Join(encodedParts, "/"))
-	normalizedURL = fmt.Sprintf("%s://%s%s", scheme, hostPort, cleanEncodedPath)
+	// The normalized URL is rebuilt from exactly the segments that go into the file tree, so
+	// the NSFID key and the torrent file tree can never disagree.
+	normalizedURL = fmt.Sprintf("%s://%s/%s", scheme, authority, strings.Join(encodedParts, "/"))
 
-	segments = make([]string, 0, 1+len(unescapedParts))
-	segments = append(segments, hostPort)
-	segments = append(segments, unescapedParts...)
+	segments = make([]string, 0, 1+len(parts))
+	segments = append(segments, authority)
+	segments = append(segments, parts...)
 
 	return normalizedURL, segments, nil
+}
+
+// validateSegment rejects decoded path segments that cannot safely become a single file tree
+// entry: path separators, NUL bytes, and Windows-specific hazards are refused outright.
+func validateSegment(seg string) error {
+	for i := 0; i < len(seg); i++ {
+		switch seg[i] {
+		case '/':
+			return fmt.Errorf("path segment %q contains '/'", seg)
+		case '\\':
+			return fmt.Errorf("path segment %q contains '\\'", seg)
+		case 0:
+			return fmt.Errorf("path segment %q contains NUL", seg)
+		}
+	}
+	if seg == "." || seg == ".." {
+		return fmt.Errorf("path segment %q is a dot segment", seg)
+	}
+	if len(seg) > 255 {
+		return fmt.Errorf("path segment is longer than 255 bytes")
+	}
+	return nil
 }
 
 // EncodeRFC3986Segment percent-encodes a single path segment leaving only RFC 3986 unreserved

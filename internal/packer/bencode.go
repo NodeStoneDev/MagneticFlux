@@ -7,20 +7,35 @@ import (
 	"strconv"
 )
 
+// maxBencodeDepth bounds the nesting the encoder will accept. The depth of a torrent equals the
+// depth of its `file tree`, which is derived from URL path segments, so without a bound a hostile
+// upstream document could drive the encoder into a stack overflow that the runtime cannot recover
+// from.
+const maxBencodeDepth = 128
+
 // EncodeBencode encodes arbitrary Go values into strict BEP-3 / BEP-52 Bencode format:
 // - int, int64, uint64 -> i<num>e
 // - string, []byte -> <len>:<bytes>
 // - []any, []string, [][]string -> l...e
 // - map[string]any, map[string][]string, map[string][]byte -> d...e (keys sorted lexicographically by raw bytes)
+//
+// Nesting deeper than maxBencodeDepth is rejected with an error rather than overflowing the stack.
 func EncodeBencode(v any) ([]byte, error) {
 	var buf bytes.Buffer
-	if err := writeBencode(&buf, v); err != nil {
+	if err := writeBencodeDepth(&buf, v, 0); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil
 }
 
 func writeBencode(buf *bytes.Buffer, v any) error {
+	return writeBencodeDepth(buf, v, 0)
+}
+
+func writeBencodeDepth(buf *bytes.Buffer, v any, depth int) error {
+	if depth > maxBencodeDepth {
+		return fmt.Errorf("bencode: nesting depth exceeds %d", maxBencodeDepth)
+	}
 	switch val := v.(type) {
 	case int:
 		buf.WriteByte('i')
@@ -45,7 +60,7 @@ func writeBencode(buf *bytes.Buffer, v any) error {
 	case []string:
 		buf.WriteByte('l')
 		for _, item := range val {
-			if err := writeBencode(buf, item); err != nil {
+			if err := writeBencodeDepth(buf, item, depth+1); err != nil {
 				return err
 			}
 		}
@@ -53,7 +68,7 @@ func writeBencode(buf *bytes.Buffer, v any) error {
 	case [][]string:
 		buf.WriteByte('l')
 		for _, item := range val {
-			if err := writeBencode(buf, item); err != nil {
+			if err := writeBencodeDepth(buf, item, depth+1); err != nil {
 				return err
 			}
 		}
@@ -61,23 +76,19 @@ func writeBencode(buf *bytes.Buffer, v any) error {
 	case []any:
 		buf.WriteByte('l')
 		for _, item := range val {
-			if err := writeBencode(buf, item); err != nil {
+			if err := writeBencodeDepth(buf, item, depth+1); err != nil {
 				return err
 			}
 		}
 		buf.WriteByte('e')
 	case map[string]any:
 		buf.WriteByte('d')
-		keys := make([]string, 0, len(val))
-		for k := range val {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
+		keys := sortedKeysOfAny(val)
 		for _, k := range keys {
-			if err := writeBencode(buf, k); err != nil {
+			if err := writeBencodeDepth(buf, k, depth+1); err != nil {
 				return err
 			}
-			if err := writeBencode(buf, val[k]); err != nil {
+			if err := writeBencodeDepth(buf, val[k], depth+1); err != nil {
 				return err
 			}
 		}
@@ -90,10 +101,10 @@ func writeBencode(buf *bytes.Buffer, v any) error {
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
-			if err := writeBencode(buf, k); err != nil {
+			if err := writeBencodeDepth(buf, k, depth+1); err != nil {
 				return err
 			}
-			if err := writeBencode(buf, val[k]); err != nil {
+			if err := writeBencodeDepth(buf, val[k], depth+1); err != nil {
 				return err
 			}
 		}
@@ -106,10 +117,10 @@ func writeBencode(buf *bytes.Buffer, v any) error {
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
-			if err := writeBencode(buf, k); err != nil {
+			if err := writeBencodeDepth(buf, k, depth+1); err != nil {
 				return err
 			}
-			if err := writeBencode(buf, val[k]); err != nil {
+			if err := writeBencodeDepth(buf, val[k], depth+1); err != nil {
 				return err
 			}
 		}
@@ -118,4 +129,13 @@ func writeBencode(buf *bytes.Buffer, v any) error {
 		return fmt.Errorf("unsupported bencode type %T", v)
 	}
 	return nil
+}
+
+func sortedKeysOfAny(m map[string]any) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }

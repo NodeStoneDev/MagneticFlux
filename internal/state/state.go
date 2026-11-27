@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -47,6 +48,10 @@ type Store struct {
 	mu   sync.Mutex
 	path string
 	data StateData
+	// droppedRecords counts major-group records discarded because they failed validation on
+	// load. Any such record forces a re-pack, which is the safe outcome: publishing a torrent
+	// whose cached path or infohash is bogus is far worse than redoing the work.
+	droppedRecords int
 }
 
 func LoadStore(path string) (*Store, error) {
@@ -74,7 +79,70 @@ func LoadStore(path string) (*Store, error) {
 	if s.data.MerkleCache == nil {
 		s.data.MerkleCache = make(map[string]CachedFileMerkle)
 	}
+	if s.data.Revision < 0 {
+		return nil, fmt.Errorf("parse state file %q: negative revision %d", path, s.data.Revision)
+	}
+	// The state file is the only thing that decides which torrent bytes get published, so a
+	// record is trusted only if it is internally consistent. A record that is not is dropped,
+	// which makes the next cycle re-pack that major group from scratch.
+	for key, rec := range s.data.MajorGroups {
+		if err := validateMajorGroupRecord(key, rec); err != nil {
+			delete(s.data.MajorGroups, key)
+			s.droppedRecords++
+		}
+	}
 	return s, nil
+}
+
+// DroppedRecords reports how many invalid major-group records were discarded at load time.
+func (s *Store) DroppedRecords() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.droppedRecords
+}
+
+func validateMajorGroupRecord(key string, rec MajorGroupRecord) error {
+	if key == "" {
+		return errors.New("empty major group key")
+	}
+	if rec.Major != key {
+		return fmt.Errorf("major %q does not match its key %q", rec.Major, key)
+	}
+	if rec.TorrentName == "" || strings.ContainsAny(rec.TorrentName, `/\`) ||
+		rec.TorrentName == "." || rec.TorrentName == ".." {
+		return fmt.Errorf("unusable torrent name %q", rec.TorrentName)
+	}
+	if !isLowerHex64(rec.InfoHashV2) {
+		return fmt.Errorf("infohash_v2 %q is not 64 lowercase hex characters", rec.InfoHashV2)
+	}
+	// The cached torrent lives at <dir>/<infohash>.torrent; anything else would let a corrupted
+	// or hostile state file point the publisher at an arbitrary file (a private key, say).
+	if rec.TorrentLocalPath == "" ||
+		filepath.Base(rec.TorrentLocalPath) != rec.InfoHashV2+".torrent" {
+		return fmt.Errorf("torrent_local_path %q does not match infohash %q", rec.TorrentLocalPath, rec.InfoHashV2)
+	}
+	if rec.PieceLength <= 0 || rec.PieceLength&(rec.PieceLength-1) != 0 {
+		return fmt.Errorf("piece_length %d is not a positive power of two", rec.PieceLength)
+	}
+	for _, v := range rec.PackedVersions {
+		if v == "" || strings.ContainsAny(v, `/\`) || v == "." || v == ".." {
+			return fmt.Errorf("unusable packed version id %q", v)
+		}
+	}
+	return nil
+}
+
+func isLowerHex64(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Store) Save() error {
@@ -91,11 +159,33 @@ func (s *Store) saveLocked() error {
 	if err != nil {
 		return err
 	}
-	tmpPath := s.path + ".tmp"
-	if err := os.WriteFile(tmpPath, raw, 0o644); err != nil {
+	// A fixed ".tmp" name lets two processes (or a leftover from a killed run) clobber each
+	// other's staging file; the rename then fails or publishes the wrong bytes.
+	tmpPath := fmt.Sprintf("%s.tmp.%d.%d", s.path, os.Getpid(), time.Now().UnixNano())
+	f, err := os.Create(tmpPath)
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmpPath, s.path)
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	// Without the fsync a crash can leave a renamed-but-empty file behind on some filesystems.
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, s.path); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }
 
 func (s *Store) Revision() int64 {

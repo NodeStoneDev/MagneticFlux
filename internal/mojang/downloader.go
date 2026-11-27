@@ -5,20 +5,39 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/NodeStoneDev/magneticflux/internal/norm"
 )
 
-const DefaultUserAgent = "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
+// DefaultUserAgent identifies this provider honestly; it used to impersonate Googlebot.
+const DefaultUserAgent = "MagneticFlux (+https://github.com/NodeStoneDev/magneticflux)"
+
+// Upper bounds on untrusted upstream payloads. Everything the provider reads comes from a
+// remote JSON document, so an unbounded io.ReadAll is a memory-exhaustion vector.
+const (
+	// MaxRawResponseBytes caps in-memory documents such as version_manifest_v2.json.
+	MaxRawResponseBytes = 32 << 20 // 32 MiB
+	// MaxSingleFileBytes caps a single artifact written to the cache (client.jar and friends).
+	MaxSingleFileBytes = 512 << 20 // 512 MiB
+	// maxRedirects bounds redirect chains followed while fetching an artifact.
+	maxRedirects = 3
+)
+
+// ErrEgressBlocked is returned when a download targets a non-public address.
+var ErrEgressBlocked = errors.New("egress to a non-public address is blocked")
 
 // DownloadItem represents a single official Mojang file to be cached locally and included in a major torrent.
 type DownloadItem struct {
@@ -81,6 +100,9 @@ type Engine struct {
 	concurrency    int
 	maxFilesPerVer int
 	assetsBaseURL  string // Default "https://resources.download.minecraft.net"
+	// allowPrivateEgress disables the public-address check. It exists only so that tests can
+	// reach loopback httptest servers; production code must never enable it.
+	allowPrivateEgress atomic.Bool
 }
 
 func NewEngine(cacheDir string, concurrency int, timeout time.Duration, maxFilesPerVer int) *Engine {
@@ -90,15 +112,78 @@ func NewEngine(cacheDir string, concurrency int, timeout time.Duration, maxFiles
 	if timeout <= 0 {
 		timeout = 60 * time.Second
 	}
-	return &Engine{
-		client: &http.Client{
-			Timeout: timeout,
-		},
+	e := &Engine{
 		cacheFilesDir:  filepath.Join(cacheDir, "files"),
 		concurrency:    concurrency,
 		maxFilesPerVer: maxFilesPerVer,
 		assetsBaseURL:  "https://resources.download.minecraft.net",
 	}
+	e.client = &http.Client{
+		Timeout:       timeout,
+		Transport:     e.newTransport(),
+		CheckRedirect: e.checkRedirect,
+	}
+	return e
+}
+
+// newTransport builds an HTTP transport that refuses to connect to non-public addresses and
+// keeps a useful idle-connection pool.
+func (e *Engine) newTransport() *http.Transport {
+	dialer := &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+		// Control runs after DNS resolution, right before connect(2), so it also defeats
+		// DNS-rebinding tricks that resolve a public name to a private address.
+		Control: func(network, address string, _ syscall.RawConn) error {
+			if e.allowPrivateEgress.Load() {
+				return nil
+			}
+			host, _, err := net.SplitHostPort(address)
+			if err != nil {
+				return fmt.Errorf("%w: %v", ErrEgressBlocked, err)
+			}
+			ip := net.ParseIP(host)
+			if ip == nil {
+				return fmt.Errorf("%w: unresolved address %q", ErrEgressBlocked, address)
+			}
+			if isNonPublicIP(ip) {
+				return fmt.Errorf("%w: %s", ErrEgressBlocked, ip)
+			}
+			return nil
+		},
+	}
+	return &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           dialer.DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   16,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+}
+
+func (e *Engine) checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= maxRedirects {
+		return fmt.Errorf("stopped after %d redirects", maxRedirects)
+	}
+	if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+		return fmt.Errorf("%w: redirect to unsupported scheme %q", ErrEgressBlocked, req.URL.Scheme)
+	}
+	return nil
+}
+
+// isNonPublicIP reports whether an address must not be reachable from a provider worker.
+func isNonPublicIP(ip net.IP) bool {
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsUnspecified() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() || ip.IsInterfaceLocalMulticast()
+}
+
+// SetAllowPrivateEgress disables the public-address check. Tests only.
+func (e *Engine) SetAllowPrivateEgress(allow bool) {
+	e.allowPrivateEgress.Store(allow)
 }
 
 func (e *Engine) SetAssetsBaseURL(baseURL string) {
@@ -122,19 +207,59 @@ func (e *Engine) FetchRaw(ctx context.Context, rawURL string) ([]byte, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("GET %s returned status %d", rawURL, resp.StatusCode)
 	}
-	return io.ReadAll(resp.Body)
+	if resp.ContentLength > MaxRawResponseBytes {
+		return nil, fmt.Errorf("GET %s refused: declared body size %d exceeds the %d byte limit",
+			rawURL, resp.ContentLength, MaxRawResponseBytes)
+	}
+	// Never buffer an unbounded response: the upstream documents are untrusted input.
+	limited := io.LimitReader(resp.Body, MaxRawResponseBytes+1)
+	body, err := io.ReadAll(limited)
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > MaxRawResponseBytes {
+		return nil, fmt.Errorf("GET %s refused: body exceeds the %d byte limit", rawURL, MaxRawResponseBytes)
+	}
+	return body, nil
 }
 
 // localSegment converts an unescaped URL path segment into a safe local filesystem name.
-// Only the first segment (the normalized host[:port]) can contain characters that are illegal
-// in Windows path components, most notably the ':' separating host and port. Escaping only
-// affects the on-disk cache path; Segments and RelKey keep the original form because they are
-// used as the BT v2 `file tree` keys and as the file Merkle cache keys.
+// Escaping only affects the on-disk cache path; Segments and RelKey keep the original form
+// because they are used as the BT v2 `file tree` keys and as the file Merkle cache keys.
+//
+// Besides the ':' that separates host and port (illegal in a Windows path component), this
+// neutralises the other Windows traps that would silently corrupt or lose files:
+// trailing dots and spaces (stripped by the OS, collapsing distinct names) and reserved
+// device names such as CON / NUL / COM1 (writes "succeed" but the data is discarded).
 func localSegment(seg string) string {
-	if !strings.ContainsAny(seg, ":") {
-		return seg
+	if seg == "" {
+		return "_"
 	}
-	return strings.ReplaceAll(seg, ":", "_")
+	out := strings.ReplaceAll(seg, ":", "_")
+	if trimmed := strings.TrimRight(out, ". "); trimmed != out {
+		out = trimmed + "_"
+	}
+	if isWindowsReservedName(out) {
+		out += "_"
+	}
+	return out
+}
+
+// windowsReservedNames are the DOS device names that cannot be used as a Windows file name.
+var windowsReservedNames = map[string]bool{
+	"CON": true, "PRN": true, "AUX": true, "NUL": true,
+	"COM1": true, "COM2": true, "COM3": true, "COM4": true, "COM5": true,
+	"COM6": true, "COM7": true, "COM8": true, "COM9": true,
+	"LPT1": true, "LPT2": true, "LPT3": true, "LPT4": true, "LPT5": true,
+	"LPT6": true, "LPT7": true, "LPT8": true, "LPT9": true,
+}
+
+func isWindowsReservedName(seg string) bool {
+	base := seg
+	if i := strings.IndexByte(base, '.'); i >= 0 {
+		base = base[:i]
+	}
+	return windowsReservedNames[strings.ToUpper(base)]
 }
 
 // BuildDownloadItem normalizes rawURL and maps it to the local persistent file cache `<cache_dir>/files/<host>/<unescaped_path>`.
@@ -145,9 +270,20 @@ func (e *Engine) BuildDownloadItem(rawURL, expectedSHA1 string, expectedSize int
 	}
 	relKey := strings.Join(segs, "/")
 	localElem := make([]string, 0, len(segs)+1)
-	localElem = append(localElem, e.cacheFilesDir, localSegment(segs[0]))
-	localElem = append(localElem, segs[1:]...)
+	localElem = append(localElem, e.cacheFilesDir)
+	for _, seg := range segs {
+		localElem = append(localElem, localSegment(seg))
+	}
 	localPath := filepath.Join(localElem...)
+
+	// Belt and braces: normalization already rejects traversal segments, but the cache path is
+	// security-critical, so refuse to hand back any path that resolves outside the cache root.
+	rel, relErr := filepath.Rel(e.cacheFilesDir, localPath)
+	if relErr != nil || rel == ".." || filepath.IsAbs(rel) ||
+		strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return nil, fmt.Errorf("refusing to map %q outside the cache directory (resolved to %q)", rawURL, localPath)
+	}
+
 	return &DownloadItem{
 		NormalizedURL: normURL,
 		Segments:      segs,
@@ -211,7 +347,13 @@ func (e *Engine) downloadOnce(ctx context.Context, item *DownloadItem) error {
 
 	h := sha1.New()
 	w := io.MultiWriter(f, h)
-	written, copyErr := io.Copy(w, resp.Body)
+	// Bound the transfer: the size comes from an untrusted document, and an absent size would
+	// otherwise stream an unbounded response onto disk.
+	limit := int64(MaxSingleFileBytes)
+	if item.ExpectedSize > 0 {
+		limit = item.ExpectedSize
+	}
+	written, copyErr := io.Copy(w, io.LimitReader(resp.Body, limit+1))
 	closeErr := f.Close()
 	if copyErr != nil {
 		_ = os.Remove(tmpPath)
@@ -220,6 +362,10 @@ func (e *Engine) downloadOnce(ctx context.Context, item *DownloadItem) error {
 	if closeErr != nil {
 		_ = os.Remove(tmpPath)
 		return closeErr
+	}
+	if written > limit {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("response for %s exceeded the %d byte limit", item.NormalizedURL, limit)
 	}
 
 	if item.ExpectedSize > 0 && written != item.ExpectedSize {
@@ -250,7 +396,10 @@ func isLocalFileValid(localPath, expectedSHA1 string, expectedSize int64) bool {
 		return false
 	}
 	if expectedSHA1 == "" {
-		return st.Size() > 0
+		// Without a digest there is nothing to verify against, so an existing file must not be
+		// trusted: reusing it let any unrelated non-empty file in the cache path be packed and
+		// published as if it were the requested artifact.
+		return false
 	}
 	f, err := os.Open(localPath)
 	if err != nil {
@@ -444,7 +593,13 @@ func (e *Engine) downloadBatch(ctx context.Context, items []*DownloadItem) error
 		go func() {
 			defer wg.Done()
 			for it := range ch {
-				if ctx.Err() != nil {
+				if err := ctx.Err(); err != nil {
+					// Report the cancellation instead of returning silently: callers used to
+					// treat the partially-filled set as complete and pack it.
+					errOnce.Do(func() {
+						firstErr = err
+						cancel()
+					})
 					return
 				}
 				if err := e.EnsureDownloaded(ctx, it); err != nil {

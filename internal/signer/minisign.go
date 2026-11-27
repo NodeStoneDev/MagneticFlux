@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
@@ -13,28 +14,47 @@ import (
 	"strings"
 )
 
-// Minisign Pure-Go Implementation (compatible with standard minisign CLI & NodeStone SDK).
-// Supports unencrypted Minisign secret keys and generating/verifying standard .minisig files
-// with custom untrusted & trusted comments.
+// Minisign implementation in pure Go, interoperable with the official minisign CLI.
 //
-// Standard Minisign binary layouts:
+// Standard Minisign binary layouts (see upstream src/minisign.h):
 // - Public key binary (42 bytes):
-//     [0..2]   SigAlg ("Ed" = 0x45, 0x64)
-//     [2..10]  KeyID (8 random bytes, little-endian uint64)
-//     [10..42] Ed25519 Public Key (32 bytes)
-// - Unencrypted secret key binary (104 bytes):
-//     [0..2]   SigAlg ("Ed")
-//     [2..4]   KdfAlg ("\x00\x00" for unencrypted)
-//     [4..6]   ChkAlg ("B2" or "\x00\x00"; we support both standard unencrypted & raw hex/base64)
-//     [6..38]  KdfSalt (32 zero bytes)
-//     [38..46] KdfOpsLimit (8 zero bytes)
-//     [46..54] KdfMemLimit (8 zero bytes)
-//     [54..62] KeyID (8 bytes)
-//     [62..126] Ed25519 Secret Key (64 bytes)
+//     [0..2]   sig_alg ("Ed" = 0x45, 0x64)
+//     [2..10]  keynum (8 random bytes, stored little-endian)
+//     [10..42] Ed25519 public key (32 bytes)
+// - Secret key binary (158 bytes):
+//     [0..2]   sig_alg ("Ed")
+//     [2..4]   kdf_alg ("\x00\x00" unencrypted, "Sc" scrypt-encrypted)
+//     [4..6]   chk_alg ("B2" = BLAKE2b-256 checksum of sig_alg||keynum||sk)
+//     [6..38]  kdf_salt (32 bytes)
+//     [38..46] kdf_opslimit (8 bytes, little-endian)
+//     [46..54] kdf_memlimit (8 bytes, little-endian)
+//     [54..62] keynum (8 bytes)
+//     [62..126] Ed25519 secret key (64 bytes: seed || public key)
+//     [126..158] chk (32 bytes)
 // - Signature binary (74 bytes):
-//     [0..2]   SigAlg ("Ed" for pure Ed25519 over message)
-//     [2..10]  KeyID (8 bytes)
-//     [10..74] Ed25519 Signature (64 bytes)
+//     [0..2]   sig_alg ("Ed" = legacy, signature over the message itself;
+//                       "ED" = prehashed, signature over BLAKE2b-512(message))
+//     [2..10]  keynum (8 bytes)
+//     [10..74] Ed25519 signature (64 bytes)
+//
+// Only unencrypted secret keys are supported: an encrypted key (kdf_alg "Sc") is rejected
+// loudly instead of being silently misinterpreted. Encrypted keys can be converted with
+// `minisign -C -W -s minisign.key` before use.
+
+const (
+	seckeyLen       = 158
+	chkOffset       = 126
+	keynumOffset    = 54
+	secretKeyOffset = 62
+	secretKeyEnd    = 126
+
+	// chkAlgBLAKE2b is the only checksum algorithm the official CLI accepts.
+	chkAlgBLAKE2b = "B2"
+
+	sigAlgLegacy  = "Ed" // Ed25519 over the raw message
+	sigAlgHashed  = "ED" // Ed25519 over BLAKE2b-512(message), the official default
+	prehashLength = 64
+)
 
 type KeyPair struct {
 	KeyID      [8]byte
@@ -42,7 +62,7 @@ type KeyPair struct {
 	PrivateKey ed25519.PrivateKey
 }
 
-// GenerateKeyPair generates a new Minisign Ed25519 key pair with a random 8-byte KeyID.
+// GenerateKeyPair generates a new Minisign Ed25519 key pair with a random 8-byte keynum.
 func GenerateKeyPair() (*KeyPair, error) {
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -76,14 +96,28 @@ func (kp *KeyPair) PublicKeyFileContent() string {
 	return fmt.Sprintf("untrusted comment: minisign public key %s\n%s\n", keyIDHex, pubStr)
 }
 
-// PrivateKeyFileContent serializes the keypair as an unencrypted minisign.key file.
+// secretKeyChecksum computes the official "chk" field: BLAKE2b-256(sig_alg || keynum || sk).
+func secretKeyChecksum(sigAlg []byte, keynum, sk []byte) []byte {
+	payload := make([]byte, 0, 2+8+64)
+	payload = append(payload, sigAlg...)
+	payload = append(payload, keynum...)
+	payload = append(payload, sk...)
+	return blake2b256(payload)
+}
+
+// PrivateKeyFileContent serializes the keypair as an unencrypted 158-byte minisign.key file
+// that the official CLI can load (`minisign -R`, `minisign -C`, `minisign -S`).
 func (kp *KeyPair) PrivateKeyFileContent() string {
-	// 2 (Ed) + 2 (KDF=00) + 2 (Chk=00) + 32 (salt) + 8 (ops) + 8 (mem) + 8 (KeyID) + 64 (Ed25519 priv) = 126 bytes
-	buf := make([]byte, 126)
+	buf := make([]byte, seckeyLen)
 	buf[0] = 'E'
 	buf[1] = 'd'
-	copy(buf[54:62], kp.KeyID[:])
-	copy(buf[62:126], kp.PrivateKey)
+	// [2..4] kdf_alg stays "\x00\x00": unencrypted.
+	copy(buf[4:6], chkAlgBLAKE2b)
+	// [6..54] kdf_salt / kdf_opslimit / kdf_memlimit stay zero for unencrypted keys.
+	copy(buf[keynumOffset:keynumOffset+8], kp.KeyID[:])
+	copy(buf[secretKeyOffset:secretKeyEnd], kp.PrivateKey)
+	copy(buf[chkOffset:], secretKeyChecksum(buf[0:2], buf[keynumOffset:keynumOffset+8], buf[secretKeyOffset:secretKeyEnd]))
+
 	b64 := base64.StdEncoding.EncodeToString(buf)
 	return fmt.Sprintf("untrusted comment: minisign unencrypted secret key\n%s\n", b64)
 }
@@ -127,7 +161,11 @@ func LoadPrivateKey(privPath string, autoGenerate bool) (*KeyPair, error) {
 	return ParsePrivateKey(string(data))
 }
 
-// ParsePrivateKey parses a Minisign private key file content.
+// ParsePrivateKey parses an unencrypted Minisign secret key file.
+//
+// The length and every algorithm tag are checked exactly: a truncated, corrupted or
+// encrypted key must fail loudly rather than yield a silently wrong key that signs with
+// a public key nobody published.
 func ParsePrivateKey(content string) (*KeyPair, error) {
 	lines := strings.Split(strings.TrimSpace(content), "\n")
 	var b64Line string
@@ -146,39 +184,78 @@ func ParsePrivateKey(content string) (*KeyPair, error) {
 	if err != nil {
 		return nil, fmt.Errorf("decode minisign private key base64: %w", err)
 	}
-	// Check our 126-byte unencrypted format or 74-byte compact format
-	if len(raw) >= 126 && raw[0] == 'E' && raw[1] == 'd' {
-		var keyID [8]byte
-		copy(keyID[:], raw[54:62])
-		privBytes := make([]byte, ed25519.PrivateKeySize)
-		copy(privBytes, raw[62:126])
-		priv := ed25519.PrivateKey(privBytes)
-		pub := priv.Public().(ed25519.PublicKey)
-		return &KeyPair{
-			KeyID:      keyID,
-			PublicKey:  pub,
-			PrivateKey: priv,
-		}, nil
+	if len(raw) != seckeyLen {
+		return nil, fmt.Errorf("unsupported minisign secret key length %d (want %d): was an actual secret key given?", len(raw), seckeyLen)
 	}
-	if len(raw) == 74 && raw[0] == 'E' && raw[1] == 'd' {
-		var keyID [8]byte
-		copy(keyID[:], raw[2:10])
-		priv := ed25519.PrivateKey(raw[10:74])
-		pub := priv.Public().(ed25519.PublicKey)
-		return &KeyPair{
-			KeyID:      keyID,
-			PublicKey:  pub,
-			PrivateKey: priv,
-		}, nil
+	if raw[0] != 'E' || raw[1] != 'd' {
+		return nil, fmt.Errorf("unsupported minisign secret key algorithm %q", string(raw[0:2]))
 	}
-	return nil, fmt.Errorf("unsupported or encrypted minisign key format (len=%d); please provide an unencrypted minisign key", len(raw))
+
+	switch string(raw[2:4]) {
+	case "\x00\x00":
+		// unencrypted, as expected
+	case "Sc":
+		return nil, errors.New("minisign secret key is passphrase-encrypted (kdf_alg=\"Sc\"); convert it with `minisign -C -W -s <key>` or generate an unencrypted key")
+	default:
+		return nil, fmt.Errorf("unsupported minisign secret key kdf_alg %q", string(raw[2:4]))
+	}
+
+	keynum := raw[keynumOffset : keynumOffset+8]
+	sk := raw[secretKeyOffset:secretKeyEnd]
+	chk := raw[chkOffset:seckeyLen]
+
+	switch string(raw[4:6]) {
+	case chkAlgBLAKE2b:
+		if !isAllZero(chk) {
+			want := secretKeyChecksum(raw[0:2], keynum, sk)
+			if subtle.ConstantTimeCompare(want, chk) != 1 {
+				return nil, errors.New("minisign secret key checksum mismatch: the key file is corrupted")
+			}
+		}
+	case "\x00\x00":
+		// Tolerated for keys produced by tools that omit the checksum.
+	default:
+		return nil, fmt.Errorf("unsupported minisign secret key chk_alg %q", string(raw[4:6]))
+	}
+
+	var keyID [8]byte
+	copy(keyID[:], keynum)
+
+	privBytes := make([]byte, ed25519.PrivateKeySize)
+	copy(privBytes, sk)
+	priv := ed25519.PrivateKey(privBytes)
+	// ed25519.PrivateKey.Public() merely copies the trailing 32 bytes, so the embedded public
+	// key is re-derived from the seed to prove the file is self-consistent.
+	derived := ed25519.NewKeyFromSeed(privBytes[:ed25519.SeedSize])
+	if !bytes.Equal(derived[ed25519.SeedSize:], privBytes[ed25519.SeedSize:]) {
+		return nil, errors.New("minisign secret key is inconsistent: embedded public key does not match its seed")
+	}
+	pub := priv.Public().(ed25519.PublicKey)
+
+	return &KeyPair{
+		KeyID:      keyID,
+		PublicKey:  pub,
+		PrivateKey: priv,
+	}, nil
+}
+
+func isAllZero(b []byte) bool {
+	for _, c := range b {
+		if c != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // Sign signs the message bytes and produces a standard 4-line `.minisig` file content:
 // Line 1: untrusted comment: <untrustedComment>
-// Line 2: Base64( "Ed" || KeyID(8B) || Signature(64B) )
+// Line 2: Base64( "Ed" || KeyNum(8B) || Signature(64B) )
 // Line 3: trusted comment: <trustedComment>
 // Line 4: Base64( Ed25519_Sign(Signature(64B) || []byte(trustedComment)) )
+//
+// The legacy ("Ed") algorithm is used so that existing verifiers which reject prehashed
+// signatures keep working; Verify accepts both.
 func (kp *KeyPair) Sign(message []byte, untrustedComment, trustedComment string) ([]byte, error) {
 	if untrustedComment == "" {
 		untrustedComment = "signature from NodeStone Compass Provider"
@@ -186,8 +263,14 @@ func (kp *KeyPair) Sign(message []byte, untrustedComment, trustedComment string)
 	if trustedComment == "" {
 		trustedComment = "namespace:minecraft"
 	}
+	// The comment is written into the file as a single line; a newline would corrupt the format.
+	if strings.ContainsAny(untrustedComment, "\r\n") {
+		return nil, errors.New("untrusted comment must not contain line breaks")
+	}
+	if strings.ContainsAny(trustedComment, "\r\n") {
+		return nil, errors.New("trusted comment must not contain line breaks")
+	}
 
-	// Pure Ed25519 signature ("Ed") over the file content
 	sig := ed25519.Sign(kp.PrivateKey, message)
 
 	sigBin := make([]byte, 74)
@@ -213,6 +296,8 @@ func (kp *KeyPair) Sign(message []byte, untrustedComment, trustedComment string)
 }
 
 // Verify verifies a `.minisig` content against message bytes and a Minisign public key string ("RW...").
+// Both signature algorithms are accepted: legacy "Ed" (over the message) and prehashed "ED"
+// (over BLAKE2b-512 of the message), the latter being the official CLI default.
 // It returns the verified trusted comment on success.
 func Verify(pubKeyStr string, message, minisigBytes []byte) (string, error) {
 	pubRaw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(pubKeyStr))
@@ -236,15 +321,23 @@ func Verify(pubKeyStr string, message, minisigBytes []byte) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("decode signature line: %w", err)
 	}
-	if len(sigBin) != 74 || sigBin[0] != 'E' || sigBin[1] != 'd' {
-		return "", errors.New("invalid signature algorithm or length")
+	if len(sigBin) != 74 {
+		return "", errors.New("invalid signature length")
+	}
+	alg := string(sigBin[0:2])
+	if alg != sigAlgLegacy && alg != sigAlgHashed {
+		return "", fmt.Errorf("invalid signature algorithm %q", alg)
 	}
 	if !bytes.Equal(sigBin[2:10], keyID) {
 		return "", errors.New("key ID mismatch")
 	}
 	fileSig := sigBin[10:74]
 
-	if !ed25519.Verify(pubKey, message, fileSig) {
+	signedContent := message
+	if alg == sigAlgHashed {
+		signedContent = blake2b512(message)
+	}
+	if !ed25519.Verify(pubKey, signedContent, fileSig) {
 		return "", errors.New("file signature verification failed")
 	}
 

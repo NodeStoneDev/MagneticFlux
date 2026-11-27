@@ -260,6 +260,8 @@ func TestEndToEnd_MultiBucket_IncrementalPack(t *testing.T) {
 		t.Fatalf("NewProviderService failed: %v", err)
 	}
 	svc.SetAssetsBaseURL(upstreamSrv.URL + "/assets")
+	// The end-to-end test talks to loopback httptest servers; production keeps the egress guard on.
+	svc.SetAllowPrivateEgress(true)
 
 	// Cycle 1: Initial poll, download, pack, sign, publish
 	updated, rev, err := svc.SyncOnce(context.Background(), false)
