@@ -7,6 +7,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -91,9 +92,21 @@ func (kp *KeyPair) PublicKeyString() string {
 
 // PublicKeyFileContent returns the standard 2-line minisign.pub content.
 func (kp *KeyPair) PublicKeyFileContent() string {
-	keyIDHex := fmt.Sprintf("%016X", binary.LittleEndian.Uint64(kp.KeyID[:]))
-	pubStr := kp.PublicKeyString()
-	return fmt.Sprintf("untrusted comment: minisign public key %s\n%s\n", keyIDHex, pubStr)
+	return fmt.Sprintf("untrusted comment: minisign public key %s\n%s\n", kp.KeyIDString(), kp.PublicKeyString())
+}
+
+// KeyIDString renders the 8-byte key id the way the minisign CLI prints it.
+func (kp *KeyPair) KeyIDString() string {
+	return fmt.Sprintf("%016X", binary.LittleEndian.Uint64(kp.KeyID[:]))
+}
+
+// Fingerprint is a short, human-checkable identifier for the signing key: the key id plus eight
+// bytes of BLAKE2b over the encoded public key. `-keycheck` prints it and compares it against the
+// key pinned in the state file, so a silently replaced key is caught before clients start
+// rejecting every manifest.
+func (kp *KeyPair) Fingerprint() string {
+	sum := blake2b256([]byte(kp.PublicKeyString()))
+	return fmt.Sprintf("%s:%s", kp.KeyIDString(), strings.ToUpper(hex.EncodeToString(sum[:8])))
 }
 
 // secretKeyChecksum computes the official "chk" field: BLAKE2b-256(sig_alg || keynum || sk).

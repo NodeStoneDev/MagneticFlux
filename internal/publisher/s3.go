@@ -155,6 +155,38 @@ func (s *S3Storage) Exists(ctx context.Context, relPath string) (bool, error) {
 	return false, fmt.Errorf("HEAD %s returned status %d", targetURL, resp.StatusCode)
 }
 
+// GetObject reads an object back so the provider can compare the manifest that is actually live
+// in a bucket with the revision recorded in state.json. A missing object returns (nil, nil).
+func (s *S3Storage) GetObject(ctx context.Context, relPath string) ([]byte, error) {
+	targetURL, canonicalURI, hostHeader, err := s.buildObjectURL(relPath)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Host = hostHeader
+	s.signRequestV4(req, canonicalURI, hostHeader, nil, time.Now().UTC())
+
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, nil
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, fmt.Errorf("GET %s failed with status %d: %s", targetURL, resp.StatusCode, strings.TrimSpace(string(bodyBytes)))
+	}
+	// A manifest is bounded and small; refuse to buffer an unbounded body from a bucket that has
+	// been replaced by something else.
+	return io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+}
+
 func (s *S3Storage) PutObject(ctx context.Context, relPath string, data []byte, contentType string) error {
 	targetURL, canonicalURI, hostHeader, err := s.buildObjectURL(relPath)
 	if err != nil {

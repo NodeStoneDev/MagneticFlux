@@ -18,7 +18,9 @@ A Compass Provider —— 基于 [NodeStone Compass Protocol (NCP)](https://gith
 5. **多存储桶（Multi-Bucket）差异化 NSCL 生成、Minisign 签名与分发 (`internal/publisher`)**：
    * 支持 `local`（本地输出文件夹 HTTP Delivery，配套内置可选 HTTP 静态服务器或对接外部 Nginx/Caddy）与 `s3`（AWS Signature V4，兼容 Cloudflare R2、AWS S3、阿里云 OSS、腾讯云 COS、MinIO）。
    * **每个桶拥有独立的 `public_base_url`**：服务端为每个桶分别渲染包含该桶专属 `delivery.url` 的 `latest.json`，并分别执行 Ed25519 Minisign 签名生成对应的 `latest.json.minisig`。
-   * 严格遵循「先输出/上传 `.torrent` 种子文件，后原子更新 `latest.json` 与 `latest.json.minisig`」的发布顺序。
+   * 严格遵循「先输出/上传 `.torrent` 种子文件，后写入 `latest.json`，最后写入 `latest.json.minisig`」的发布顺序（签名上传失败会重试三次并回读确认可读）。
+  * 发布是「未完成即重试」语义：每轮开始前先把 `publish_pending` 落盘，只有全部桶都上传成功才清除；因此某个桶失败后，后续轮次会持续重试，而不是永远停在旧清单上。
+  * 启动时会回读各桶已经在线上的 `latest.json`：若其 `revision` 大于本地 `state.json` 记录（例如状态文件丢失或从旧备份恢复），会自动采用线上更大的 revision 并安排下一次发布，避免发布比客户端已缓存版本更小的 revision 而被整份拒收；若线上清单属于其它 `namespace`，则直接报错退出。
 
 ---
 
@@ -54,6 +56,8 @@ cp configs/config.example.json configs/config.json
 # 按需修改 configs/config.json 中的 whitelist、piece_length 以及 buckets 的 public_base_url
 ```
 
+> 配置文件缺失时服务会直接退出，不再回落到内置默认配置——默认配置对应全量 Mojang 目录（约 900 个版本、上百 GiB），静默回落在容器里表现为「启动成功但疯狂下载」。
+
 ### 2. 启动容器
 
 ```bash
@@ -80,9 +84,14 @@ go build -o magneticflux ./cmd/provider
 # 手动生成一对新的 Minisign 密钥
 ./magneticflux -keygen ./data/keys/minisign.key
 
+# 打印当前签名密钥的 key id 与指纹，并核对它是否与 state.json 里固定的公钥一致（不一致退出码为 1）
+./magneticflux -config ./configs/config.json -keycheck
+
 # 单次执行一轮轮询、打包、签名与发布后退出（适合 Cron 或 CI 调试）
 ./magneticflux -config ./configs/config.example.json -once
 
 # 常驻守护进程运行
-./magneticflux -config ./configs/config.example.json
+./magneticflux -config ./configs/config.json
 ```
+
+`/healthz` 不再恒返回 200：当存在未完成的发布（`publish_pending`）或上一次发布会话记录到错误时，返回 503 并输出 `status=degraded`、当前 `revision`、`published_revision` 与 `last_publish_error`，便于监控直接告警。

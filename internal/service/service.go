@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -80,14 +81,78 @@ func NewProviderService(cfg *config.Config) (*ProviderService, error) {
 		return nil, err
 	}
 
-	return &ProviderService{
+	svc := &ProviderService{
 		cfg:      cfg,
 		store:    store,
 		engine:   engine,
 		keyPair:  kp,
 		builders: builders,
 		buckets:  buckets,
-	}, nil
+	}
+
+	// state.json is the only record of the revision this provider has reached. If it is lost or
+	// restored from an old backup while the buckets still serve revision N, starting again at 1
+	// would make every client reject the manifest permanently. Reconcile upwards before serving.
+	reconcileCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := svc.reconcilePublishedRevisions(reconcileCtx); err != nil {
+		return nil, err
+	}
+
+	return svc, nil
+}
+
+// manifestHeader is the small subset of an NSCL needed to reconcile revisions.
+type manifestHeader struct {
+	FileType  string `json:"filetype"`
+	Namespace string `json:"namespace"`
+	Revision  int64  `json:"revision"`
+}
+
+// reconcilePublishedRevisions compares the manifests that are already live in the configured
+// buckets with the revision recorded in state.json and adopts the higher one.
+func (s *ProviderService) reconcilePublishedRevisions(ctx context.Context) error {
+	if len(s.buckets) == 0 || len(s.builders) == 0 {
+		return nil
+	}
+	var (
+		highest int64
+		source  string
+	)
+	for _, bp := range s.buckets {
+		for _, vb := range s.builders {
+			relPath := vb.NSCLRelativePath(s.cfg.Server.Namespace)
+			data, err := bp.Storage.GetObject(ctx, relPath)
+			if err != nil {
+				log.Printf("[Reconcile] WARNING: cannot read %s from bucket %q: %v", relPath, bp.Config.Name, err)
+				continue
+			}
+			if len(data) == 0 {
+				continue
+			}
+			var hdr manifestHeader
+			if err := json.Unmarshal(data, &hdr); err != nil {
+				return fmt.Errorf("bucket %q serves an unparseable manifest at %s: %w", bp.Config.Name, relPath, err)
+			}
+			if hdr.Namespace != s.cfg.Server.Namespace {
+				return fmt.Errorf("bucket %q serves namespace %q at %s but this provider publishes namespace %q; refusing to publish over a foreign manifest",
+					bp.Config.Name, hdr.Namespace, relPath, s.cfg.Server.Namespace)
+			}
+			if hdr.Revision > highest {
+				highest = hdr.Revision
+				source = fmt.Sprintf("%s (%s)", bp.Config.Name, relPath)
+			}
+		}
+	}
+	if highest <= s.store.Revision() {
+		return nil
+	}
+	log.Printf("[Reconcile] WARNING: buckets already serve revision %d from %s, but state records only %d; adopting %d so no client sees a revision going backwards",
+		highest, source, s.store.Revision(), highest)
+	if err := s.store.AdoptRevision(highest); err != nil {
+		return fmt.Errorf("adopt published revision %d: %w", highest, err)
+	}
+	return nil
 }
 
 func (s *ProviderService) PublicKeyString() string {
@@ -127,6 +192,8 @@ func (s *ProviderService) SyncOnce(ctx context.Context, forcePublish bool) (bool
 	groups := mojang.FilterAndGroupVersions(&manifest, s.cfg.Mojang.Whitelist)
 	log.Printf("[Filter] Whitelist matched %d major version group(s)", len(groups))
 
+	configDigest := s.packerConfigDigest()
+
 	anyGroupRepacked := false
 	activeMajors := make(map[string]bool)
 	var majorArtifacts []protocol.TorrentArtifact
@@ -144,11 +211,11 @@ func (s *ProviderService) SyncOnce(ctx context.Context, forcePublish bool) (bool
 			targetVerIDs = append(targetVerIDs, v.ID)
 		}
 
-		needsRepack, cachedRec := s.store.NeedsRepack(grp.Major, targetVerIDs, s.cfg.Packer.PieceLength)
+		needsRepack, cachedRec := s.store.NeedsRepack(grp.Major, targetVerIDs, s.cfg.Packer.PieceLength, configDigest)
 		if !needsRepack {
 			// Load already-packed torrent from local cache
 			tBytes, readErr := os.ReadFile(cachedRec.TorrentLocalPath)
-			if readErr == nil && len(tBytes) > 0 {
+			if readErr == nil && len(tBytes) > 0 && isValidTorrentBytes(tBytes) {
 				log.Printf("[Packer] Major group %s (%s) is up-to-date (versions=%v, hash=%s), reusing cached torrent",
 					grp.Major, grp.TorrentName, cachedRec.PackedVersions, shortHash(cachedRec.InfoHashV2))
 				majorArtifacts = append(majorArtifacts, protocol.TorrentArtifact{
@@ -217,9 +284,11 @@ func (s *ProviderService) SyncOnce(ctx context.Context, forcePublish bool) (bool
 			TorrentName:      grp.TorrentName,
 			InfoHashV2:       built.InfoHashV2,
 			TorrentLocalPath: torrentLocalPath,
+			TorrentSHA256:    sha256SumHex(built.TorrentBytes),
 			PackedVersions:   targetVerIDs,
 			EntryURLs:        entryURLs,
 			PieceLength:      s.cfg.Packer.PieceLength,
+			ConfigDigest:     configDigest,
 		}
 		if err := s.store.UpdateMajorGroup(rec); err != nil {
 			return false, s.store.Revision(), fmt.Errorf("save major group state %s: %w", grp.Major, err)
@@ -242,14 +311,26 @@ func (s *ProviderService) SyncOnce(ctx context.Context, forcePublish bool) (bool
 		log.Printf("[Packer] WARNING: failed to prune stale major groups: %v", err)
 	}
 
-	if !anyGroupRepacked && !forcePublish && s.store.Revision() > 0 {
-		log.Printf("[Poller] No new unpacked versions in whitelist (current revision=%d). Skipping publish.", s.store.Revision())
+	// Skipping is only safe when nothing was re-packed AND nothing is left unpublished. The
+	// pending flag is what makes a half-finished publish recoverable: Revision alone had already
+	// been advanced before the upload, so a failed publish used to be skipped forever.
+	if !anyGroupRepacked && !forcePublish && s.store.Revision() > 0 && !s.store.PublishPending() {
+		log.Printf("[Poller] No new unpacked versions in whitelist (revision=%d, nothing pending). Skipping publish.", s.store.Revision())
 		return false, s.store.Revision(), nil
+	}
+
+	if err := s.store.PinSigningKey(s.keyPair.PublicKeyString()); err != nil {
+		return false, s.store.Revision(), err
 	}
 
 	newRev, err := s.store.NextRevision(manifestSHA)
 	if err != nil {
 		return false, s.store.Revision(), fmt.Errorf("increment revision: %w", err)
+	}
+	// Record "not published yet" before the first byte goes out, so a crash or a bucket failure
+	// leaves the intent behind for the next cycle instead of a silent success.
+	if err := s.store.MarkPublishPending(); err != nil {
+		return false, newRev, fmt.Errorf("mark publish pending: %w", err)
 	}
 
 	buildCtx := &protocol.BuildContext{
@@ -271,13 +352,70 @@ func (s *ProviderService) SyncOnce(ctx context.Context, forcePublish bool) (bool
 		newRev, len(s.builders), len(s.buckets))
 
 	if err := publisher.PublishAll(ctx, buildCtx, s.builders, s.buckets, s.cfg.Packer.Trackers, s.keyPair); err != nil {
-		return false, newRev, fmt.Errorf("publish revision %d: %w", newRev, err)
+		reason := fmt.Sprintf("publish revision %d: %v", newRev, err)
+		if recErr := s.store.RecordPublishFailure(reason); recErr != nil {
+			log.Printf("[Publisher] WARNING: failed to record publish failure: %v", recErr)
+		}
+		return false, newRev, errors.New(reason)
 	}
 
-	log.Printf("[Publisher] Successfully published revision %d (Minisign Public Key: %s)",
-		newRev, s.keyPair.PublicKeyString())
+	if err := s.store.MarkPublished(newRev); err != nil {
+		return true, newRev, fmt.Errorf("record publish success: %w", err)
+	}
+
+	log.Printf("[Publisher] Successfully published revision %d to %d bucket(s) (Minisign Public Key: %s)",
+		newRev, len(s.buckets), s.keyPair.PublicKeyString())
 
 	return true, newRev, nil
+}
+
+// packerConfigDigest captures every setting that shapes the torrent bytes. trackers, ns-schemes,
+// ns-mirrors and webseed URLs sit outside the info dictionary, so changing them changes the
+// published file without changing the infohash.
+func (s *ProviderService) packerConfigDigest() string {
+	payload := struct {
+		PieceLength int      `json:"piece_length"`
+		CreatedBy   string   `json:"created_by"`
+		NSSchemes   []string `json:"ns_schemes"`
+		Trackers    []string `json:"trackers"`
+		WebSeedURLs []string `json:"webseed_urls"`
+		NSMirrors   any      `json:"ns_mirrors"`
+	}{
+		PieceLength: s.cfg.Packer.PieceLength,
+		CreatedBy:   s.cfg.Packer.CreatedBy,
+		NSSchemes:   s.cfg.Packer.NSSchemes,
+		Trackers:    s.cfg.Packer.Trackers,
+		WebSeedURLs: s.cfg.Packer.WebSeedURLs,
+		NSMirrors:   s.cfg.Packer.NSMirrors,
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return ""
+	}
+	return sha256SumHex(raw)
+}
+
+func (s *ProviderService) bucketNames() []string {
+	names := make([]string, 0, len(s.buckets))
+	for _, bp := range s.buckets {
+		names = append(names, bp.Config.Name)
+	}
+	return names
+}
+
+// Health reports the publishing state for the /healthz endpoint.
+func (s *ProviderService) Health() state.HealthSnapshot {
+	return s.store.Health()
+}
+
+// isValidTorrentBytes is a cheap sanity check on a cached torrent before it is re-published: a
+// truncated or foreign file must never be uploaded just because a path existed.
+func isValidTorrentBytes(b []byte) bool {
+	if len(b) < 2 {
+		return false
+	}
+	// A bencoded torrent is a dictionary: it starts with 'd' and ends with 'e'.
+	return b[0] == 'd' && b[len(b)-1] == 'e'
 }
 
 func sha256SumHex(data []byte) string {

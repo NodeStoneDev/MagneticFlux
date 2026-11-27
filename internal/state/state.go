@@ -1,9 +1,12 @@
 package state
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -21,27 +24,41 @@ type MajorGroupRecord struct {
 	TorrentName      string   `json:"torrent_name"`       // e.g. "minecraft-1.21-full"
 	InfoHashV2       string   `json:"infohash_v2"`        // 64-char hex BT v2 infohash
 	TorrentLocalPath string   `json:"torrent_local_path"` // Cached .torrent path on local disk
+	TorrentSHA256    string   `json:"torrent_sha256"`     // SHA-256 of the cached .torrent bytes
 	PackedVersions   []string `json:"packed_versions"`    // Sorted list of minor version IDs packed into this torrent
 	EntryURLs        []string `json:"entry_urls"`         // Normalized official URLs of <version>.json and <asset_index>.json in this major package
 	PieceLength      int      `json:"piece_length"`       // PieceLength used when packing
+	ConfigDigest     string   `json:"config_digest"`      // Digest of the packer settings that shape the torrent bytes
 	UpdatedAt        string   `json:"updated_at"`
 }
 
 // CachedFileMerkle stores precomputed BEP-52 Merkle hashes for a local cached file so re-packing
 // a major version when a new point release comes out doesn't re-hash thousands of unchanged files.
 type CachedFileMerkle struct {
-	Size        int64  `json:"size"`
-	ModTimeUnix int64  `json:"mod_time_unix"`
-	PieceLength int    `json:"piece_length"`
-	PiecesRoot  []byte `json:"pieces_root"`
-	PieceLayers []byte `json:"piece_layers"`
+	Size         int64  `json:"size"`
+	ModTimeUnix  int64  `json:"mod_time_unix"` // UnixNano, despite the historical field name
+	PieceLength  int    `json:"piece_length"`
+	SampleDigest string `json:"sample_digest"` // SHA-256 over size + head + tail, a cheap content probe
+	PiecesRoot   []byte `json:"pieces_root"`
+	PieceLayers  []byte `json:"piece_layers"`
 }
 
 type StateData struct {
 	Revision           int64                       `json:"revision"`
+	PublishedRevision  int64                       `json:"published_revision"`
 	LastManifestSHA256 string                      `json:"last_manifest_sha256"`
 	MajorGroups        map[string]MajorGroupRecord `json:"major_groups"`
 	MerkleCache        map[string]CachedFileMerkle `json:"merkle_cache"` // key: relative file path "<host>/<path>"
+	// PublishPending is set before a revision is uploaded and cleared only after every bucket
+	// accepted it. Without it "revision advanced" and "published" are the same bit, so one failed
+	// upload silences every later cycle.
+	PublishPending bool `json:"publish_pending"`
+	// SigningKey pins the public key that produced the current manifest. A key that silently
+	// changed would make every client reject the manifest while the provider reports success.
+	SigningKey string `json:"signing_key,omitempty"`
+	// LastPublishAttempt/LastPublishError feed the health endpoint.
+	LastPublishAttempt string `json:"last_publish_attempt"`
+	LastPublishError   string `json:"last_publish_error"`
 }
 
 type Store struct {
@@ -194,6 +211,116 @@ func (s *Store) Revision() int64 {
 	return s.data.Revision
 }
 
+// PublishedRevision is the highest revision that every bucket confirmed.
+func (s *Store) PublishedRevision() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.data.PublishedRevision
+}
+
+// MarkPublishPending records, before any upload starts, that the current revision is not yet
+// live everywhere. The poll loop consults PublishPending() instead of Revision() alone, so a
+// publish that failed half way is retried on the next cycle instead of being skipped forever.
+func (s *Store) MarkPublishPending() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.data.PublishPending = true
+	s.data.LastPublishAttempt = time.Now().UTC().Format(time.RFC3339)
+	return s.saveLocked()
+}
+
+// PublishPending reports whether the current revision still needs to be published.
+func (s *Store) PublishPending() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.data.PublishPending
+}
+
+// MarkPublished clears the pending flag once every bucket accepted the revision.
+func (s *Store) MarkPublished(revision int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.data.PublishPending = false
+	if revision > s.data.PublishedRevision {
+		s.data.PublishedRevision = revision
+	}
+	s.data.LastPublishAttempt = time.Now().UTC().Format(time.RFC3339)
+	s.data.LastPublishError = ""
+	return s.saveLocked()
+}
+
+// RecordPublishFailure stores the last publish error for the health endpoint; the pending flag
+// stays set, so the next cycle tries again.
+func (s *Store) RecordPublishFailure(reason string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.data.LastPublishAttempt = time.Now().UTC().Format(time.RFC3339)
+	s.data.LastPublishError = reason
+	return s.saveLocked()
+}
+
+// HealthSnapshot is a consistent view of the publishing state.
+type HealthSnapshot struct {
+	Revision           int64  `json:"revision"`
+	PublishedRevision  int64  `json:"published_revision"`
+	PublishPending     bool   `json:"publish_pending"`
+	LastPublishAttempt string `json:"last_publish_attempt,omitempty"`
+	LastPublishError   string `json:"last_publish_error,omitempty"`
+}
+
+func (s *Store) Health() HealthSnapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return HealthSnapshot{
+		Revision:           s.data.Revision,
+		PublishedRevision:  s.data.PublishedRevision,
+		PublishPending:     s.data.PublishPending,
+		LastPublishAttempt: s.data.LastPublishAttempt,
+		LastPublishError:   s.data.LastPublishError,
+	}
+}
+
+// AdoptRevision raises the stored revision to rev when a manifest that is already live in a
+// bucket claims a higher revision. A client refuses a manifest whose revision is lower than the
+// one it has cached, so a lost or rolled-back state file must never be allowed to publish a
+// smaller number: the live manifests win, and the cycle publishes rev+1.
+func (s *Store) AdoptRevision(rev int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if rev <= s.data.Revision {
+		return nil
+	}
+	s.data.Revision = rev
+	s.data.PublishPending = true
+	return s.saveLocked()
+}
+
+// PinnedSigningKey returns the public key recorded by the first successful publish.
+func (s *Store) PinnedSigningKey() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.data.SigningKey
+}
+
+// PinSigningKey records the signing public key on first publish and refuses to change it later.
+// A silent key change makes every client reject the manifest while the provider still reports
+// success, so this is a hard stop rather than a warning.
+func (s *Store) PinSigningKey(key string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if key == "" {
+		return errors.New("refusing to pin an empty signing key")
+	}
+	if s.data.SigningKey == "" {
+		s.data.SigningKey = key
+		return s.saveLocked()
+	}
+	if s.data.SigningKey != key {
+		return fmt.Errorf("signing key changed: state records %q, provider is using %q; restore the original key or clear state.signing_key deliberately", s.data.SigningKey, key)
+	}
+	return nil
+}
+
 func (s *Store) NextRevision(lastManifestSHA string) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -209,9 +336,9 @@ func (s *Store) NextRevision(lastManifestSHA string) (int64, error) {
 // It returns true if:
 // - The major group has never been packed
 // - The sorted list of target minor versions differs from PackedVersions
-// - The configured pieceLength changed
-// - The cached .torrent file on disk is missing
-func (s *Store) NeedsRepack(major string, targetVersions []string, pieceLength int) (bool, MajorGroupRecord) {
+// - The configured pieceLength or any other torrent-shaping setting changed
+// - The cached .torrent file on disk is missing, unreadable or does not match its recorded digest
+func (s *Store) NeedsRepack(major string, targetVersions []string, pieceLength int, configDigest string) (bool, MajorGroupRecord) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -220,6 +347,12 @@ func (s *Store) NeedsRepack(major string, targetVersions []string, pieceLength i
 		return true, MajorGroupRecord{}
 	}
 	if rec.PieceLength != pieceLength {
+		return true, rec
+	}
+	// trackers / ns-schemes / ns-mirrors / webseed all live outside the info dictionary, so they
+	// change the torrent bytes without changing the infohash; without this check the published
+	// torrent keeps advertising the old trackers.
+	if configDigest != "" && rec.ConfigDigest != configDigest {
 		return true, rec
 	}
 	sortedTarget := append([]string(nil), targetVersions...)
@@ -236,7 +369,29 @@ func (s *Store) NeedsRepack(major string, targetVersions []string, pieceLength i
 	if _, err := os.Stat(rec.TorrentLocalPath); err != nil {
 		return true, rec
 	}
+	// A truncated or swapped cache file is worse than a missing one: it would be published
+	// verbatim. Verify it against the digest recorded when it was written.
+	if rec.TorrentSHA256 != "" {
+		if _, err := os.Stat(rec.TorrentLocalPath); err == nil {
+			if sum, err := fileSHA256(rec.TorrentLocalPath); err != nil || sum != rec.TorrentSHA256 {
+				return true, rec
+			}
+		}
+	}
 	return false, rec
+}
+
+func fileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func (s *Store) UpdateMajorGroup(rec MajorGroupRecord) error {
@@ -268,8 +423,39 @@ func (s *Store) PruneMajorGroups(activeMajors map[string]bool) error {
 	return nil
 }
 
+// sampleDigest hashes the size plus the head and tail of a file. It is far cheaper than a full
+// hash but still detects replaced content, which size+mtime alone does not (a restored backup or
+// `rsync -t` keeps both identical while the bytes differ).
+func sampleDigest(path string, size int64) (string, error) {
+	const window = 64 << 10
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+
+	h := sha256.New()
+	fmt.Fprintf(h, "%d:", size)
+	head := int64(window)
+	if size < head {
+		head = size
+	}
+	if _, err := io.CopyN(h, f, head); err != nil && err != io.EOF {
+		return "", err
+	}
+	if size > window {
+		if _, err := f.Seek(-int64(window), io.SeekEnd); err != nil {
+			return "", err
+		}
+		if _, err := io.CopyN(h, f, window); err != nil {
+			return "", err
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
 // GetOrComputeFileMerkle checks if a local file's Merkle hashes are already cached for the given
-// size, mtime, and pieceLength; if not, it computes and caches them.
+// size, mtime, sample digest and pieceLength; if not, it computes and caches them.
 func (s *Store) GetOrComputeFileMerkle(relKey, fullPath string, pieceLength int) (*packer.FileMerkleResult, error) {
 	st, err := os.Stat(fullPath)
 	if err != nil {
@@ -281,6 +467,15 @@ func (s *Store) GetOrComputeFileMerkle(relKey, fullPath string, pieceLength int)
 	s.mu.Unlock()
 
 	if ok && cached.Size == st.Size() && cached.ModTimeUnix == st.ModTime().UnixNano() && cached.PieceLength == pieceLength {
+		// Even with a matching size and mtime the content may have been replaced, so compare a
+		// cheap content probe before trusting the cached Merkle root.
+		if cached.SampleDigest == "" {
+			ok = false
+		} else if digest, err := sampleDigest(fullPath, st.Size()); err != nil || digest != cached.SampleDigest {
+			ok = false
+		}
+	}
+	if ok {
 		return &packer.FileMerkleResult{
 			Length:      cached.Size,
 			PiecesRoot:  cached.PiecesRoot,
@@ -292,14 +487,19 @@ func (s *Store) GetOrComputeFileMerkle(relKey, fullPath string, pieceLength int)
 	if err != nil {
 		return nil, err
 	}
+	digest, err := sampleDigest(fullPath, st.Size())
+	if err != nil {
+		return nil, err
+	}
 
 	s.mu.Lock()
 	s.data.MerkleCache[relKey] = CachedFileMerkle{
-		Size:        res.Length,
-		ModTimeUnix: st.ModTime().UnixNano(),
-		PieceLength: pieceLength,
-		PiecesRoot:  res.PiecesRoot,
-		PieceLayers: res.PieceLayers,
+		Size:         res.Length,
+		ModTimeUnix:  st.ModTime().UnixNano(),
+		PieceLength:  pieceLength,
+		SampleDigest: digest,
+		PiecesRoot:   res.PiecesRoot,
+		PieceLayers:  res.PieceLayers,
 	}
 	s.mu.Unlock()
 

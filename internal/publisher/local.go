@@ -38,6 +38,20 @@ func (l *LocalStorage) Exists(_ context.Context, relPath string) (bool, error) {
 	return !st.IsDir() && st.Size() > 0, nil
 }
 
+// GetObject reads an object back. It exists so the provider can compare the manifest that is
+// actually live in a bucket with the revision recorded in state.json.
+func (l *LocalStorage) GetObject(_ context.Context, relPath string) ([]byte, error) {
+	fullPath := filepath.Join(l.rootDir, filepath.FromSlash(relPath))
+	data, err := os.ReadFile(fullPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read %s: %w", fullPath, err)
+	}
+	return data, nil
+}
+
 func (l *LocalStorage) PutObject(_ context.Context, relPath string, data []byte, _ string) error {
 	fullPath := filepath.Join(l.rootDir, filepath.FromSlash(relPath))
 	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {

@@ -1,0 +1,234 @@
+package service
+
+import (
+	"context"
+	"crypto/sha1"
+	"encoding/hex"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/NodeStoneDev/magneticflux/internal/config"
+)
+
+func sha1HexBytes(b []byte) string {
+	sum := sha1.Sum(b)
+	return hex.EncodeToString(sum[:])
+}
+
+// newTinyUpstream serves the smallest possible Mojang layout: one release, one client jar and one
+// library. Keeping it this small makes the packer, the downloader and the publisher all execute
+// for real without the test depending on the network.
+func newTinyUpstream(t *testing.T) *httptest.Server {
+	t.Helper()
+	jar := []byte("client-jar-bytes")
+	lib := []byte("library-bytes")
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		base := srv.URL
+		verJSON := fmt.Sprintf(`{
+  "id": "1.21.3",
+  "downloads": {
+    "client": {"sha1": "%s", "size": %d, "url": "%s/v1/objects/%s/client.jar"}
+  },
+  "libraries": [
+    {"name": "com.mojang:logging:1.1.1", "downloads": {"artifact": {"path": "com/mojang/logging/1.1.1/logging-1.1.1.jar", "sha1": "%s", "size": %d, "url": "%s/maven/logging-1.1.1.jar"}}}
+  ]
+}`, sha1HexBytes(jar), len(jar), base, sha1HexBytes(jar), sha1HexBytes(lib), len(lib), base)
+
+		switch {
+		case r.URL.Path == "/mc/game/version_manifest_v2.json":
+			manifest := fmt.Sprintf(
+				`{"latest":{"release":"1.21.3","snapshot":"1.21.3"},"versions":[{"id":"1.21.3","type":"release","url":"%s/v1/packages/%s/1.21.3.json","sha1":"%s"}]}`,
+				base, sha1HexBytes([]byte(verJSON)), sha1HexBytes([]byte(verJSON)))
+			_, _ = w.Write([]byte(manifest))
+		case strings.Contains(r.URL.Path, "/v1/packages/"):
+			_, _ = w.Write([]byte(verJSON))
+		case strings.HasSuffix(r.URL.Path, "client.jar"):
+			_, _ = w.Write(jar)
+		case strings.HasSuffix(r.URL.Path, "logging-1.1.1.jar"):
+			_, _ = w.Write(lib)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func tinyConfig(t *testing.T, tmpDir, manifestURL string, buckets []config.BucketConfig) *config.Config {
+	t.Helper()
+	cfg := config.DefaultConfig()
+	cfg.Server.WorkerID = "magneticflux-test-worker"
+	cfg.Server.Namespace = "minecraft"
+	cfg.Storage.CacheDir = filepath.Join(tmpDir, "cache")
+	cfg.Storage.StateFile = filepath.Join(tmpDir, "state.json")
+	cfg.Server.HTTPListen = ""
+	cfg.Server.HTTPServeDir = ""
+	cfg.Protocols.Enabled = []string{"v010"}
+	cfg.Mojang.ManifestURL = manifestURL
+	cfg.Mojang.Whitelist = config.WhitelistConfig{
+		AllowTypes:    []string{"release"},
+		MajorVersions: []string{"1.21"},
+	}
+	cfg.Packer.PieceLength = 16384
+	cfg.Minisign = config.MinisignConfig{
+		PrivateKeyPath: filepath.Join(tmpDir, "keys", "minisign.key"),
+		AutoGenerate:   true,
+	}
+	cfg.Buckets = buckets
+	return cfg
+}
+
+// TestPublishFailureIsRetriedAndRecovers is the regression test for the worst failure in the
+// review: a publish that failed on one bucket advanced the revision but left no manifest, and
+// every later cycle then took the "nothing to do" early exit, so the manifest never appeared.
+func TestPublishFailureIsRetriedAndRecovers(t *testing.T) {
+	srv := newTinyUpstream(t)
+	tmpDir := t.TempDir()
+
+	goodDir := filepath.Join(tmpDir, "output", "good")
+	brokenDir := filepath.Join(tmpDir, "output", "broken")
+	// A regular file where the bucket directory should be makes every write into it fail, which
+	// is a deterministic stand-in for a bucket that is unreachable or read-only.
+	if err := os.MkdirAll(filepath.Dir(brokenDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(brokenDir, []byte("not a directory"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := tinyConfig(t, tmpDir, srv.URL+"/mc/game/version_manifest_v2.json", []config.BucketConfig{
+		{Name: "good", Type: "local", Enabled: true, LocalDir: goodDir, PublicBaseURL: "https://good.example.com"},
+		{Name: "broken", Type: "local", Enabled: true, LocalDir: brokenDir, PublicBaseURL: "https://broken.example.com"},
+	})
+	svc, err := NewProviderService(cfg)
+	if err != nil {
+		t.Fatalf("new provider service: %v", err)
+	}
+	svc.SetAllowPrivateEgress(true)
+
+	ctx := context.Background()
+
+	// Cycle 1: the second bucket fails, so the cycle must report an error and stay pending.
+	_, rev1, err := svc.SyncOnce(ctx, false)
+	if err == nil {
+		t.Fatalf("cycle 1 should have failed: the second bucket cannot be written")
+	}
+	if rev1 != 1 {
+		t.Fatalf("cycle 1 revision = %d, want 1", rev1)
+	}
+	if !svc.store.PublishPending() {
+		t.Fatalf("cycle 1 must leave the publish marked pending, otherwise it is never retried")
+	}
+	if _, statErr := os.Stat(filepath.Join(goodDir, "v010", "minecraft", "latest.json")); statErr != nil {
+		t.Fatalf("the first bucket is published before the second one fails, expected its manifest: %v", statErr)
+	}
+
+	// Cycle 2 with the same broken bucket: previously this returned "Skipping publish" with a nil
+	// error, which is exactly how the manifest was lost forever. It must keep failing loudly.
+	_, rev2, err2 := svc.SyncOnce(ctx, false)
+	if err2 == nil {
+		t.Fatalf("cycle 2 must retry the failed publish and report the failure, not skip it")
+	}
+	if rev2 <= rev1 {
+		t.Fatalf("cycle 2 revision = %d, want > %d: a retried publish gets a fresh revision", rev2, rev1)
+	}
+
+	// Repair the bucket: the next cycle must publish without needing a new Mojang version.
+	if err := os.Remove(brokenDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(brokenDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	updated, rev3, err3 := svc.SyncOnce(ctx, false)
+	if err3 != nil {
+		t.Fatalf("cycle 3 must succeed after the bucket is repaired, got: %v", err3)
+	}
+	if !updated {
+		t.Fatalf("cycle 3 reported no update even though it published a pending revision")
+	}
+	if rev3 <= rev2 {
+		t.Fatalf("cycle 3 revision = %d, want > %d", rev3, rev2)
+	}
+	if svc.store.PublishPending() {
+		t.Fatalf("cycle 3 succeeded, the pending flag must be cleared")
+	}
+	for _, dir := range []string{goodDir, brokenDir} {
+		if _, statErr := os.Stat(filepath.Join(dir, "v010", "minecraft", "latest.json")); statErr != nil {
+			t.Fatalf("bucket %s is missing its manifest after recovery: %v", dir, statErr)
+		}
+		if _, statErr := os.Stat(filepath.Join(dir, "v010", "minecraft", "latest.json.minisig")); statErr != nil {
+			t.Fatalf("bucket %s is missing its signature after recovery: %v", dir, statErr)
+		}
+	}
+
+	// A fourth cycle with nothing to do may finally skip.
+	_, _, err4 := svc.SyncOnce(ctx, false)
+	if err4 != nil {
+		t.Fatalf("cycle 4 should be a no-op, got: %v", err4)
+	}
+}
+
+// TestRevisionIsAdoptedFromPublishedManifest covers the other half of the same failure: state.json
+// was lost, so the provider would have restarted at revision 1 while the buckets already served a
+// much higher one, and every client would have rejected the manifest forever.
+func TestRevisionIsAdoptedFromPublishedManifest(t *testing.T) {
+	srv := newTinyUpstream(t)
+	tmpDir := t.TempDir()
+	bucketDir := filepath.Join(tmpDir, "output", "live")
+
+	manifestPath := filepath.Join(bucketDir, "v010", "minecraft", "latest.json")
+	if err := os.MkdirAll(filepath.Dir(manifestPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	live := `{"filetype":"nscl/v0.10","namespace":"minecraft","revision":1090}`
+	if err := os.WriteFile(manifestPath, []byte(live), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := tinyConfig(t, tmpDir, srv.URL+"/mc/game/version_manifest_v2.json", []config.BucketConfig{
+		{Name: "live", Type: "local", Enabled: true, LocalDir: bucketDir, PublicBaseURL: "https://live.example.com"},
+	})
+	svc, err := NewProviderService(cfg)
+	if err != nil {
+		t.Fatalf("new provider service: %v", err)
+	}
+	if got := svc.store.Revision(); got != 1090 {
+		t.Fatalf("revision = %d, want 1090 adopted from the live manifest", got)
+	}
+	if !svc.store.PublishPending() {
+		t.Fatalf("adopting a revision must leave a publish pending so the next manifest is 1091")
+	}
+}
+
+// TestForeignNamespaceManifestIsRejected: publishing this provider's namespace over a manifest
+// that belongs to another namespace would silently hijack it.
+func TestForeignNamespaceManifestIsRejected(t *testing.T) {
+	srv := newTinyUpstream(t)
+	tmpDir := t.TempDir()
+	bucketDir := filepath.Join(tmpDir, "output", "foreign")
+
+	manifestPath := filepath.Join(bucketDir, "v010", "minecraft", "latest.json")
+	if err := os.MkdirAll(filepath.Dir(manifestPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	foreign := `{"filetype":"nscl/v0.10","namespace":"someone-else","revision":7}`
+	if err := os.WriteFile(manifestPath, []byte(foreign), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := tinyConfig(t, tmpDir, srv.URL+"/mc/game/version_manifest_v2.json", []config.BucketConfig{
+		{Name: "foreign", Type: "local", Enabled: true, LocalDir: bucketDir, PublicBaseURL: "https://foreign.example.com"},
+	})
+	if _, err := NewProviderService(cfg); err == nil {
+		t.Fatalf("a manifest with a foreign namespace must be refused")
+	}
+}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
@@ -15,6 +16,7 @@ import (
 	"github.com/NodeStoneDev/magneticflux/internal/config"
 	"github.com/NodeStoneDev/magneticflux/internal/service"
 	"github.com/NodeStoneDev/magneticflux/internal/signer"
+	"github.com/NodeStoneDev/magneticflux/internal/state"
 )
 
 func main() {
@@ -23,6 +25,7 @@ func main() {
 		once         = flag.Bool("once", false, "Run a single poll-pack-publish cycle and exit")
 		forcePublish = flag.Bool("force-publish", false, "Force re-rendering and publishing NSCL even if no new Mojang version was added")
 		keygenOut    = flag.String("keygen", "", "Generate a new Minisign keypair at the specified private key path and exit")
+		keyCheck     = flag.Bool("keycheck", false, "Print the signing key fingerprint and verify it matches the key pinned in the state file, then exit")
 	)
 	flag.Parse()
 
@@ -37,21 +40,51 @@ func main() {
 		}
 		fmt.Printf("Generated Minisign private key: %s\n", *keygenOut)
 		fmt.Printf("Generated Minisign public key:  %s\n", pubPath)
+		fmt.Printf("Key ID:                         %s\n", kp.KeyIDString())
+		fmt.Printf("Fingerprint:                    %s\n", kp.Fingerprint())
 		fmt.Printf("Public Key String (for client provider.minisign_keys):\n%s\n", kp.PublicKeyString())
 		return
 	}
 
 	var cfg *config.Config
-	if _, err := os.Stat(*configPath); err == nil {
-		loaded, loadErr := config.Load(*configPath)
-		if loadErr != nil {
-			log.Fatalf("Failed to load config %s: %v", *configPath, loadErr)
+	if _, err := os.Stat(*configPath); err != nil {
+		// Falling through to the defaults here is how a container with an unmounted config
+		// volume ends up downloading the entire Mojang catalogue into ./data while reporting
+		// success, so a missing config is now a hard error.
+		log.Fatalf("[Main] Config file %s is not readable (%v): refusing to start with built-in defaults. Pass -config, or copy configs/config.example.json to that path.", *configPath, err)
+	}
+	loaded, loadErr := config.Load(*configPath)
+	if loadErr != nil {
+		log.Fatalf("Failed to load config %s: %v", *configPath, loadErr)
+	}
+	cfg = loaded
+	log.Printf("[Main] Loaded configuration from %s", *configPath)
+
+	if *keyCheck {
+		kp, err := signer.LoadPrivateKey(cfg.Minisign.PrivateKeyPath, false)
+		if err != nil {
+			log.Fatalf("[Keycheck] Failed to load private key %s: %v", cfg.Minisign.PrivateKeyPath, err)
 		}
-		cfg = loaded
-		log.Printf("[Main] Loaded configuration from %s", *configPath)
-	} else {
-		log.Printf("[Main] Config file %s not found, using default configuration", *configPath)
-		cfg = config.DefaultConfig()
+		fmt.Printf("key file:    %s\n", cfg.Minisign.PrivateKeyPath)
+		fmt.Printf("key id:      %s\n", kp.KeyIDString())
+		fmt.Printf("fingerprint: %s\n", kp.Fingerprint())
+		fmt.Printf("public key:  %s\n", kp.PublicKeyString())
+
+		store, err := state.LoadStore(cfg.Storage.StateFile)
+		if err != nil {
+			log.Fatalf("[Keycheck] Failed to load state %s: %v", cfg.Storage.StateFile, err)
+		}
+		pinned := store.PinnedSigningKey()
+		if pinned == "" {
+			fmt.Printf("state:       no key pinned yet (%s); the first successful publish pins this key\n", cfg.Storage.StateFile)
+			return
+		}
+		if pinned != kp.PublicKeyString() {
+			fmt.Printf("state:       MISMATCH — state pinned %s\n", pinned)
+			os.Exit(1)
+		}
+		fmt.Printf("state:       matches the pinned key\n")
+		return
 	}
 
 	svc, err := service.NewProviderService(cfg)
@@ -82,9 +115,33 @@ func main() {
 		}
 		mux := http.NewServeMux()
 		mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+			snap := svc.Health()
+			status := http.StatusOK
+			statusText := "ok"
+			if snap.PublishPending || snap.LastPublishError != "" {
+				// A provider that is running but has stopped publishing is exactly the failure the
+				// old unconditional 200 hid from every monitoring system.
+				status = http.StatusServiceUnavailable
+				statusText = "degraded"
+			}
+			payload := struct {
+				Status             string `json:"status"`
+				Revision           int64  `json:"revision"`
+				PublishedRevision  int64  `json:"published_revision"`
+				PublishPending     bool   `json:"publish_pending"`
+				LastPublishAttempt string `json:"last_publish_attempt,omitempty"`
+				LastPublishError   string `json:"last_publish_error,omitempty"`
+			}{
+				Status:             statusText,
+				Revision:           snap.Revision,
+				PublishedRevision:  snap.PublishedRevision,
+				PublishPending:     snap.PublishPending,
+				LastPublishAttempt: snap.LastPublishAttempt,
+				LastPublishError:   snap.LastPublishError,
+			}
 			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"status":"ok"}`))
+			w.WriteHeader(status)
+			_ = json.NewEncoder(w).Encode(payload)
 		})
 		fs := http.FileServer(http.Dir(cfg.Server.HTTPServeDir))
 		mux.Handle("/", withCORSAndMIME(fs))
