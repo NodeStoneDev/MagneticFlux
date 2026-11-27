@@ -1,14 +1,45 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net/url"
 	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/NodeStoneDev/magneticflux/internal/packer"
 )
+
+const (
+	// DefaultWorkerID is the identity written into generatedBy and recorded in the state file.
+	DefaultWorkerID = "magneticflux-worker-01"
+	// DefaultNamespace is the Compass namespace published when none is configured.
+	DefaultNamespace = "minecraft"
+
+	// DefaultConcurrency matches DefaultConfig().Mojang.Concurrency, so an unset value and a
+	// zeroed one behave the same instead of silently picking a third number.
+	DefaultConcurrency = 16
+
+	// MinPollInterval stops a "1s" poll interval from hammering Mojang and the state file.
+	MinPollInterval = 10 * time.Second
+	// MinRequestTimeout and MaxRequestTimeout bound a single upstream request.
+	MinRequestTimeout = time.Second
+	MaxRequestTimeout = 10 * time.Minute
+	// MaxPieceLength stops a mistyped piece_length from producing multi-gigabyte piece layers.
+	MaxPieceLength = 16 << 20
+	// MaxConcurrency bounds download parallelism.
+	MaxConcurrency = 256
+)
+
+// namespacePattern is the only shape accepted for server.namespace. It becomes a directory
+// name under every bucket, so anything that can escape or collide is rejected up front.
+var namespacePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
 
 type Config struct {
 	Server    ServerConfig    `json:"server"`
@@ -28,6 +59,8 @@ type ServerConfig struct {
 	HTTPServeDir string `json:"http_serve_dir"`
 }
 
+// ParsedPollInterval returns the poll interval, falling back to ten minutes. Validate rejects
+// unparseable and too-small values first, so the fallback only covers zero-value Configs.
 func (s ServerConfig) ParsedPollInterval() time.Duration {
 	d, err := time.ParseDuration(s.PollInterval)
 	if err != nil || d <= 0 {
@@ -51,6 +84,15 @@ type MojangConfig struct {
 	RequestTimeout string          `json:"request_timeout"`
 	MaxFilesPerVer int             `json:"max_files_per_version"` // Optional cap for testing (0 = unlimited, downloads all libraries + assets)
 	Whitelist      WhitelistConfig `json:"whitelist"`
+}
+
+// ParsedRequestTimeout returns the per-request timeout. Validate rejects unparseable values.
+func (m MojangConfig) ParsedRequestTimeout() (time.Duration, error) {
+	d, err := time.ParseDuration(m.RequestTimeout)
+	if err != nil {
+		return 0, fmt.Errorf("mojang.request_timeout %q is not a duration (e.g. \"60s\"): %w", m.RequestTimeout, err)
+	}
+	return d, nil
 }
 
 type WhitelistConfig struct {
@@ -120,8 +162,8 @@ func (b BucketConfig) ResolvedSecretKey() string {
 func DefaultConfig() *Config {
 	return &Config{
 		Server: ServerConfig{
-			WorkerID:     "compass-worker-hk-01",
-			Namespace:    "minecraft",
+			WorkerID:     DefaultWorkerID,
+			Namespace:    DefaultNamespace,
 			PollInterval: "10m",
 			HTTPListen:   ":8080",
 			HTTPServeDir: "./data/output/local-http",
@@ -135,7 +177,7 @@ func DefaultConfig() *Config {
 		},
 		Mojang: MojangConfig{
 			ManifestURL:    "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json",
-			Concurrency:    16,
+			Concurrency:    DefaultConcurrency,
 			RequestTimeout: "60s",
 			MaxFilesPerVer: 0,
 			Whitelist: WhitelistConfig{
@@ -143,7 +185,7 @@ func DefaultConfig() *Config {
 				MajorVersions:       []string{"1.21"},
 				ExactVersions:       []string{},
 				MaxMajorGroups:      2,
-				MaxVersionsPerMajor: 2,
+				MaxVersionsPerMajor: 0,
 			},
 		},
 		Packer: PackerConfig{
@@ -176,54 +218,281 @@ func DefaultConfig() *Config {
 	}
 }
 
-// Load reads and validates a JSON configuration file.
+// Load reads and validates a JSON configuration file. Unknown keys are rejected: a mistyped
+// "whitelst" or "piece_lenght" used to be dropped silently and the built-in default was used
+// instead, which is indistinguishable from a working configuration until the bill arrives.
 func Load(path string) (*Config, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read config %q: %w", path, err)
 	}
 	cfg := DefaultConfig()
-	if err := json.Unmarshal(raw, cfg); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(cfg); err != nil {
 		return nil, fmt.Errorf("parse config %q: %w", path, err)
 	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, fmt.Errorf("parse config %q: unexpected trailing data after the top-level object", path)
+	}
 	if err := cfg.Validate(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("config %q: %w", path, err)
 	}
 	return cfg, nil
 }
 
+// Validate normalises the configuration and rejects values that would produce a provider which
+// starts successfully but publishes something wrong. Anything that can only be discovered by a
+// client (an empty manifest, an unsupported protocol, a bucket that overwrites another) is a
+// hard error here rather than a warning in the log.
 func (c *Config) Validate() error {
-	if strings.TrimSpace(c.Server.Namespace) == "" {
-		c.Server.Namespace = "minecraft"
+	// --- server ---
+	c.Server.WorkerID = strings.TrimSpace(c.Server.WorkerID)
+	if c.Server.WorkerID == "" {
+		c.Server.WorkerID = DefaultWorkerID
 	}
-	if strings.TrimSpace(c.Server.WorkerID) == "" {
-		c.Server.WorkerID = "compass-worker-01"
+
+	ns := strings.TrimSpace(c.Server.Namespace)
+	if ns == "" {
+		ns = DefaultNamespace
 	}
+	if !namespacePattern.MatchString(ns) || strings.Contains(ns, "..") {
+		hint := ""
+		if lower := strings.ToLower(ns); lower != ns && namespacePattern.MatchString(lower) {
+			hint = fmt.Sprintf(" (did you mean %q?)", lower)
+		}
+		return fmt.Errorf("server.namespace %q is invalid%s: use 1-63 lowercase characters from [a-z0-9._-], starting with a letter or digit, and no \"..\" segment", c.Server.Namespace, hint)
+	}
+	c.Server.Namespace = ns
+
+	if _, err := time.ParseDuration(c.Server.PollInterval); err != nil {
+		return fmt.Errorf("server.poll_interval %q is not a duration (e.g. \"10m\", \"30s\"): %w", c.Server.PollInterval, err)
+	}
+	if d := c.Server.ParsedPollInterval(); d < MinPollInterval {
+		return fmt.Errorf("server.poll_interval must be at least %s (got %s)", MinPollInterval, d)
+	}
+
+	c.Server.HTTPListen = strings.TrimSpace(c.Server.HTTPListen)
+	c.Server.HTTPServeDir = strings.TrimSpace(c.Server.HTTPServeDir)
+
+	// --- storage ---
+	if strings.TrimSpace(c.Storage.CacheDir) == "" {
+		return errors.New("storage.cache_dir must be set: an empty value would download into the working directory")
+	}
+	if strings.TrimSpace(c.Storage.StateFile) == "" {
+		return errors.New("storage.state_file must be set: without it the revision restarts from 1 and clients reject every later manifest")
+	}
+
+	// --- protocols ---
+	if len(c.Protocols.Enabled) == 0 {
+		c.Protocols.Enabled = []string{"v010"}
+	}
+	for _, p := range c.Protocols.Enabled {
+		if strings.TrimSpace(p) != "v010" {
+			return fmt.Errorf("protocols.enabled contains unsupported protocol %q (only \"v010\" is implemented)", p)
+		}
+	}
+
+	// --- mojang ---
+	if err := validateHTTPURL("mojang.manifest_url", c.Mojang.ManifestURL); err != nil {
+		return err
+	}
+	if c.Mojang.Concurrency == 0 {
+		c.Mojang.Concurrency = DefaultConcurrency
+	}
+	if c.Mojang.Concurrency < 0 {
+		return fmt.Errorf("mojang.concurrency must not be negative (got %d)", c.Mojang.Concurrency)
+	}
+	if c.Mojang.Concurrency > MaxConcurrency {
+		return fmt.Errorf("mojang.concurrency must be at most %d (got %d)", MaxConcurrency, c.Mojang.Concurrency)
+	}
+	if _, err := c.Mojang.ParsedRequestTimeout(); err != nil {
+		return err
+	}
+	if d, _ := c.Mojang.ParsedRequestTimeout(); d < MinRequestTimeout || d > MaxRequestTimeout {
+		return fmt.Errorf("mojang.request_timeout must be between %s and %s (got %s)", MinRequestTimeout, MaxRequestTimeout, d)
+	}
+	if c.Mojang.MaxFilesPerVer < 0 {
+		return fmt.Errorf("mojang.max_files_per_version must not be negative (got %d): a negative cap disables the limit entirely", c.Mojang.MaxFilesPerVer)
+	}
+
+	wl := &c.Mojang.Whitelist
+	wl.AllowTypes = trimNonEmpty(wl.AllowTypes)
+	wl.MajorVersions = trimNonEmpty(wl.MajorVersions)
+	wl.ExactVersions = trimNonEmpty(wl.ExactVersions)
+	if len(wl.AllowTypes) == 0 && len(wl.MajorVersions) == 0 && len(wl.ExactVersions) == 0 {
+		return errors.New("mojang.whitelist selects nothing: allow_types, major_versions and exact_versions are all empty. " +
+			"An empty whitelist means every type, i.e. all 926 versions of the current Mojang catalogue and roughly 126 GiB of downloads; " +
+			"list at least one type, major version or exact version explicitly")
+	}
+	if wl.MaxMajorGroups < 0 {
+		return fmt.Errorf("mojang.whitelist.max_major_groups must not be negative (got %d); use 0 for no limit", wl.MaxMajorGroups)
+	}
+	if wl.MaxVersionsPerMajor < 0 {
+		return fmt.Errorf("mojang.whitelist.max_versions_per_major must not be negative (got %d); use 0 for every matching version", wl.MaxVersionsPerMajor)
+	}
+	if wl.MaxMajorGroups > 0 && len(wl.MajorVersions) > wl.MaxMajorGroups {
+		return fmt.Errorf("mojang.whitelist.major_versions lists %d groups but max_major_groups is %d: %d group(s) would be dropped silently. Raise max_major_groups (0 = unlimited) or remove the extra entries",
+			len(wl.MajorVersions), wl.MaxMajorGroups, len(wl.MajorVersions)-wl.MaxMajorGroups)
+	}
+
+	// --- packer ---
 	if c.Packer.PieceLength <= 0 {
 		c.Packer.PieceLength = packer.BlockSize
 	}
 	if c.Packer.PieceLength < packer.BlockSize || (c.Packer.PieceLength&(c.Packer.PieceLength-1)) != 0 {
 		return fmt.Errorf("packer.piece_length must be a power of 2 and >= %d (got %d)", packer.BlockSize, c.Packer.PieceLength)
 	}
-	if len(c.Protocols.Enabled) == 0 {
-		c.Protocols.Enabled = []string{"v010"}
+	if c.Packer.PieceLength > MaxPieceLength {
+		return fmt.Errorf("packer.piece_length must be at most %d (got %d): larger pieces multiply the piece-layer size every client has to hold in memory", MaxPieceLength, c.Packer.PieceLength)
 	}
-	if c.Mojang.Concurrency <= 0 {
-		c.Mojang.Concurrency = 8
+	if strings.TrimSpace(c.Packer.CreatedBy) == "" {
+		return errors.New("packer.created_by must be set: it is part of the torrent info dictionary")
 	}
-	activeBuckets := 0
-	for i := range c.Buckets {
-		b := &c.Buckets[i]
-		b.PublicBaseURL = strings.TrimRight(strings.TrimSpace(b.PublicBaseURL), "/")
-		if b.Enabled {
-			activeBuckets++
-			if b.PublicBaseURL == "" {
-				return fmt.Errorf("bucket %q has empty public_base_url", b.Name)
+	if len(c.Packer.NSSchemes) == 0 {
+		return errors.New("packer.ns_schemes must contain at least one scheme, e.g. \"https://\"")
+	}
+	for _, s := range c.Packer.NSSchemes {
+		if err := validateNSScheme(s); err != nil {
+			return err
+		}
+	}
+	for i, t := range c.Packer.Trackers {
+		if err := validateHTTPURL(fmt.Sprintf("packer.trackers[%d]", i), t); err != nil {
+			return err
+		}
+	}
+	for host, mirrors := range c.Packer.NSMirrors {
+		if strings.TrimSpace(host) == "" {
+			return errors.New("packer.ns_mirrors contains an empty host key")
+		}
+		for i, m := range mirrors {
+			if err := validateHTTPURL(fmt.Sprintf("packer.ns_mirrors[%q][%d]", host, i), m); err != nil {
+				return err
 			}
 		}
 	}
+	for i, w := range c.Packer.WebSeedURLs {
+		if err := validateHTTPURL(fmt.Sprintf("packer.webseed_urls[%d]", i), w); err != nil {
+			return err
+		}
+	}
+
+	// --- minisign ---
+	if strings.TrimSpace(c.Minisign.PrivateKeyPath) == "" {
+		return errors.New("minisign.private_key_path must be set")
+	}
+
+	// --- buckets ---
+	activeBuckets := 0
+	names := make(map[string]bool, len(c.Buckets))
+	localDirs := make(map[string]string, len(c.Buckets))
+	for i := range c.Buckets {
+		b := &c.Buckets[i]
+		b.Name = strings.TrimSpace(b.Name)
+		b.Type = strings.ToLower(strings.TrimSpace(b.Type))
+		b.PublicBaseURL = strings.TrimRight(strings.TrimSpace(b.PublicBaseURL), "/")
+		b.Prefix = strings.Trim(strings.TrimSpace(b.Prefix), "/")
+		b.LocalDir = strings.TrimSpace(b.LocalDir)
+
+		if b.Name == "" {
+			return fmt.Errorf("buckets[%d] has an empty name", i)
+		}
+		if names[b.Name] {
+			return fmt.Errorf("duplicate bucket name %q", b.Name)
+		}
+		names[b.Name] = true
+
+		switch b.Type {
+		case "local":
+			if b.LocalDir == "" {
+				return fmt.Errorf("bucket %q (type local) must set local_dir", b.Name)
+			}
+			clean := filepath.Clean(b.LocalDir)
+			if other, ok := localDirs[clean]; ok {
+				return fmt.Errorf("buckets %q and %q share local_dir %q: they would overwrite each other's manifest and torrents", other, b.Name, clean)
+			}
+			localDirs[clean] = b.Name
+			b.LocalDir = clean
+		case "s3":
+			if b.Bucket == "" {
+				return fmt.Errorf("bucket %q (type s3) must set bucket", b.Name)
+			}
+			if b.Endpoint == "" {
+				return fmt.Errorf("bucket %q (type s3) must set endpoint", b.Name)
+			}
+		default:
+			return fmt.Errorf("bucket %q has unsupported type %q (want \"local\" or \"s3\")", b.Name, b.Type)
+		}
+
+		if !b.Enabled {
+			continue
+		}
+		activeBuckets++
+		if b.PublicBaseURL == "" {
+			return fmt.Errorf("bucket %q has empty public_base_url", b.Name)
+		}
+		if err := validateHTTPURL(fmt.Sprintf("bucket %q public_base_url", b.Name), b.PublicBaseURL); err != nil {
+			return err
+		}
+		if b.Type == "s3" && (b.ResolvedAccessKey() == "" || b.ResolvedSecretKey() == "") {
+			return fmt.Errorf("bucket %q (type s3) has no credentials: set access_key/secret_key, or access_key_env/secret_key_env with the variables exported", b.Name)
+		}
+	}
 	if activeBuckets == 0 {
-		return fmt.Errorf("at least one enabled bucket is required in buckets configuration")
+		return errors.New("at least one enabled bucket is required in buckets configuration")
+	}
+
+	// The built-in HTTP server serves exactly one directory; if that is not a bucket's local_dir
+	// the provider publishes successfully and every client gets a 404.
+	if c.Server.HTTPListen != "" {
+		if c.Server.HTTPServeDir == "" {
+			return errors.New("server.http_listen is set but server.http_serve_dir is empty")
+		}
+		cleanServe := filepath.Clean(c.Server.HTTPServeDir)
+		if _, ok := localDirs[cleanServe]; !ok {
+			return fmt.Errorf("server.http_serve_dir %q is not the local_dir of any bucket: the built-in HTTP server would answer 404 for every published file", cleanServe)
+		}
+		c.Server.HTTPServeDir = cleanServe
 	}
 	return nil
+}
+
+func trimNonEmpty(in []string) []string {
+	out := in[:0]
+	for _, s := range in {
+		if s = strings.TrimSpace(s); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func validateHTTPURL(field, raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return fmt.Errorf("%s %q is not a valid URL: %w", field, raw, err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("%s %q must be an absolute http(s) URL", field, raw)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("%s %q has no host", field, raw)
+	}
+	return nil
+}
+
+// validateNSScheme checks the "https://" style values that go into the torrent's ns-schemes list.
+func validateNSScheme(raw string) error {
+	s := strings.TrimSpace(raw)
+	if !strings.HasSuffix(s, "://") {
+		return fmt.Errorf("packer.ns_schemes entry %q must end with \"://\" (e.g. \"https://\")", raw)
+	}
+	switch strings.TrimSuffix(s, "://") {
+	case "http", "https":
+		return nil
+	default:
+		return fmt.Errorf("packer.ns_schemes entry %q must be \"http://\" or \"https://\"", raw)
+	}
 }

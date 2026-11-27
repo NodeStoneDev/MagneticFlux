@@ -25,16 +25,24 @@ func main() {
 		once         = flag.Bool("once", false, "Run a single poll-pack-publish cycle and exit")
 		forcePublish = flag.Bool("force-publish", false, "Force re-rendering and publishing NSCL even if no new Mojang version was added")
 		keygenOut    = flag.String("keygen", "", "Generate a new Minisign keypair at the specified private key path and exit")
+		keygenForce  = flag.Bool("keygen-force", false, "Allow -keygen to overwrite an existing keypair (destroys the old private key)")
 		keyCheck     = flag.Bool("keycheck", false, "Print the signing key fingerprint and verify it matches the key pinned in the state file, then exit")
 	)
 	flag.Parse()
 
 	if *keygenOut != "" {
+		pubPath := *keygenOut + ".pub"
+		if !*keygenForce {
+			for _, p := range []string{*keygenOut, pubPath} {
+				if _, err := os.Stat(p); err == nil {
+					log.Fatalf("[Keygen] %s already exists: refusing to overwrite an existing signing key. Move it out of the way, or pass -keygen-force if you really mean to destroy it (every client will reject signatures made by the new key until it is redistributed).", p)
+				}
+			}
+		}
 		kp, err := signer.GenerateKeyPair()
 		if err != nil {
 			log.Fatalf("Failed to generate Minisign keypair: %v", err)
 		}
-		pubPath := *keygenOut + ".pub"
 		if err := kp.SaveKeyFiles(*keygenOut, pubPath); err != nil {
 			log.Fatalf("Failed to save Minisign key files: %v", err)
 		}

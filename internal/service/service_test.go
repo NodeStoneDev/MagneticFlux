@@ -213,6 +213,10 @@ func TestEndToEnd_MultiBucket_IncrementalPack(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.Server.WorkerID = "magneticflux-test-worker"
 	cfg.Server.Namespace = "minecraft"
+	// The service never starts the built-in HTTP server; leaving http_listen set would make
+	// Validate demand that http_serve_dir be one of the (temporary) bucket directories.
+	cfg.Server.HTTPListen = ""
+	cfg.Server.HTTPServeDir = ""
 	cfg.Storage.CacheDir = cacheDir
 	cfg.Storage.StateFile = stateFile
 	cfg.Protocols.Enabled = []string{"v010"}

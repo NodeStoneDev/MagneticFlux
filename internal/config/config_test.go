@@ -1,0 +1,278 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// writeConfig writes raw JSON into a temporary file and returns its path.
+func writeConfig(t *testing.T, body string) string {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	return path
+}
+
+// validConfigJSON is the smallest configuration that passes Validate: one enabled local bucket,
+// a narrow whitelist, and the built-in HTTP server turned off so no serve_dir is required.
+const validConfigJSON = `{
+  "server": {"namespace": "minecraft", "poll_interval": "10m", "http_listen": ""},
+  "storage": {"cache_dir": "./cache", "state_file": "./state.json"},
+  "mojang": {
+    "whitelist": {"allow_types": ["release"], "major_versions": ["1.21"]}
+  },
+  "minisign": {"private_key_path": "./keys/minisign.key"},
+  "buckets": [
+    {"name": "local", "type": "local", "enabled": true, "public_base_url": "http://127.0.0.1:8080", "local_dir": "./out"}
+  ]
+}`
+
+func TestLoadExampleConfig(t *testing.T) {
+	// The shipped example must stay loadable: users copy it verbatim as their first config.
+	path := filepath.Join("..", "..", "configs", "config.example.json")
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("configs/config.example.json does not load: %v", err)
+	}
+	if cfg.Server.Namespace != "minecraft" {
+		t.Fatalf("namespace = %q, want minecraft", cfg.Server.Namespace)
+	}
+	if cfg.Mojang.Whitelist.MaxVersionsPerMajor != 0 {
+		t.Fatalf("max_versions_per_major = %d, want 0 (every matching version of the major group)", cfg.Mojang.Whitelist.MaxVersionsPerMajor)
+	}
+}
+
+func TestLoadRejectsUnknownFields(t *testing.T) {
+	// A misspelled key used to be dropped silently, leaving the built-in default in place.
+	path := writeConfig(t, strings.Replace(validConfigJSON, `"cache_dir"`, `"cache_dirr"`, 1))
+	_, err := Load(path)
+	if err == nil {
+		t.Fatal("expected an error for an unknown field")
+	}
+	if !strings.Contains(err.Error(), "cache_dirr") {
+		t.Fatalf("error should name the unknown field, got: %v", err)
+	}
+}
+
+func TestLoadRejectsTrailingData(t *testing.T) {
+	path := writeConfig(t, validConfigJSON+"{}")
+	if _, err := Load(path); err == nil {
+		t.Fatal("expected an error for trailing data after the top-level object")
+	}
+}
+
+func TestValidateRejectsEmptyWhitelist(t *testing.T) {
+	path := writeConfig(t, strings.Replace(validConfigJSON,
+		`"whitelist": {"allow_types": ["release"], "major_versions": ["1.21"]}`,
+		`"whitelist": {"allow_types": [], "major_versions": [], "exact_versions": []}`, 1))
+	_, err := Load(path)
+	if err == nil {
+		t.Fatal("expected an error: an all-empty whitelist selects the whole catalogue")
+	}
+	for _, want := range []string{"926 versions", "126 GiB"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error should spell out the consequence (%q), got: %v", want, err)
+		}
+	}
+}
+
+func TestValidateRejectsMajorVersionsOverLimit(t *testing.T) {
+	path := writeConfig(t, strings.Replace(validConfigJSON,
+		`"major_versions": ["1.21"]`,
+		`"major_versions": ["1.19", "1.20", "1.21"], "max_major_groups": 2`, 1))
+	_, err := Load(path)
+	if err == nil {
+		t.Fatal("expected an error: three groups were requested but only two would be packed")
+	}
+	if !strings.Contains(err.Error(), "max_major_groups") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestValidateRejectsNegativeNumbers(t *testing.T) {
+	cases := map[string]struct{ from, to, want string }{
+		"negative max_versions_per_major": {`"major_versions": ["1.21"]`, `"major_versions": ["1.21"], "max_versions_per_major": -1`, "max_versions_per_major"},
+		"negative max_major_groups":       {`"major_versions": ["1.21"]`, `"major_versions": ["1.21"], "max_major_groups": -2`, "max_major_groups"},
+		"negative max_files_per_version":  {`"whitelist"`, `"max_files_per_version": -7, "whitelist"`, "max_files_per_version"},
+		"negative concurrency":            {`"whitelist"`, `"concurrency": -100, "whitelist"`, "mojang.concurrency"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			path := writeConfig(t, strings.Replace(validConfigJSON, tc.from, tc.to, 1))
+			_, err := Load(path)
+			if err == nil {
+				t.Fatalf("expected an error mentioning %s", tc.want)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+func TestValidateRejectsUnparseableDurations(t *testing.T) {
+	cases := map[string]struct{ from, to string }{
+		"poll_interval":   {`"poll_interval": "10m"`, `"poll_interval": "10 minutes"`},
+		"request_timeout": {`"whitelist"`, `"request_timeout": "60 secs", "whitelist"`},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			path := writeConfig(t, strings.Replace(validConfigJSON, tc.from, tc.to, 1))
+			_, err := Load(path)
+			if err == nil {
+				t.Fatalf("expected an error for an unparseable %s", name)
+			}
+			if !strings.Contains(err.Error(), name) {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+func TestValidateRejectsTooSmallPollInterval(t *testing.T) {
+	path := writeConfig(t, strings.Replace(validConfigJSON, `"poll_interval": "10m"`, `"poll_interval": "1s"`, 1))
+	if _, err := Load(path); err == nil {
+		t.Fatal("expected an error for a 1s poll interval")
+	}
+}
+
+func TestValidateRejectsBadNamespace(t *testing.T) {
+	for _, ns := range []string{"MineCraft", "mine/../craft", "mine craft", "-minecraft", ""} {
+		t.Run(ns, func(t *testing.T) {
+			path := writeConfig(t, strings.Replace(validConfigJSON, `"namespace": "minecraft"`, `"namespace": "`+ns+`"`, 1))
+			cfg, err := Load(path)
+			if ns == "" {
+				// An empty namespace falls back to the default rather than failing.
+				if err != nil {
+					t.Fatalf("empty namespace should be defaulted, got: %v", err)
+				}
+				if cfg.Server.Namespace != DefaultNamespace {
+					t.Fatalf("namespace = %q, want %q", cfg.Server.Namespace, DefaultNamespace)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("expected an error for namespace %q", ns)
+			}
+		})
+	}
+}
+
+func TestValidateRejectsUnsupportedProtocol(t *testing.T) {
+	body := strings.Replace(validConfigJSON, `"mojang": {`, `"protocols": {"enabled": ["v011"]}, "mojang": {`, 1)
+	_, err := Load(writeConfig(t, body))
+	if err == nil || !strings.Contains(err.Error(), "v011") {
+		t.Fatalf("expected an unsupported-protocol error, got: %v", err)
+	}
+}
+
+func TestValidateRejectsPieceLengthAboveLimit(t *testing.T) {
+	body := strings.Replace(validConfigJSON, `"mojang": {`, `"packer": {"piece_length": 1073741824}, "mojang": {`, 1)
+	_, err := Load(writeConfig(t, body))
+	if err == nil || !strings.Contains(err.Error(), "piece_length") {
+		t.Fatalf("expected a piece_length error, got: %v", err)
+	}
+}
+
+func TestValidateRejectsDuplicateBucketNames(t *testing.T) {
+	body := strings.Replace(validConfigJSON,
+		`{"name": "local", "type": "local", "enabled": true, "public_base_url": "http://127.0.0.1:8080", "local_dir": "./out"}`,
+		`{"name": "local", "type": "local", "enabled": true, "public_base_url": "http://127.0.0.1:8080", "local_dir": "./out"},
+		 {"name": "local", "type": "local", "enabled": false, "public_base_url": "http://a.example.com", "local_dir": "./out2"}`, 1)
+	_, err := Load(writeConfig(t, body))
+	if err == nil || !strings.Contains(err.Error(), "duplicate bucket name") {
+		t.Fatalf("expected a duplicate-name error, got: %v", err)
+	}
+}
+
+func TestValidateRejectsSharedLocalDir(t *testing.T) {
+	body := strings.Replace(validConfigJSON,
+		`{"name": "local", "type": "local", "enabled": true, "public_base_url": "http://127.0.0.1:8080", "local_dir": "./out"}`,
+		`{"name": "local", "type": "local", "enabled": true, "public_base_url": "http://127.0.0.1:8080", "local_dir": "./out"},
+		 {"name": "second", "type": "local", "enabled": true, "public_base_url": "http://a.example.com", "local_dir": "./out/"}`, 1)
+	_, err := Load(writeConfig(t, body))
+	if err == nil || !strings.Contains(err.Error(), "share local_dir") {
+		t.Fatalf("expected a shared local_dir error, got: %v", err)
+	}
+}
+
+func TestValidateRejectsUnknownBucketType(t *testing.T) {
+	body := strings.Replace(validConfigJSON, `"type": "local"`, `"type": "gopher"`, 1)
+	_, err := Load(writeConfig(t, body))
+	if err == nil || !strings.Contains(err.Error(), "unsupported type") {
+		t.Fatalf("expected an unsupported-type error, got: %v", err)
+	}
+}
+
+func TestValidateRejectsS3BucketWithoutCredentials(t *testing.T) {
+	body := strings.Replace(validConfigJSON,
+		`{"name": "local", "type": "local", "enabled": true, "public_base_url": "http://127.0.0.1:8080", "local_dir": "./out"}`,
+		`{"name": "local", "type": "local", "enabled": true, "public_base_url": "http://127.0.0.1:8080", "local_dir": "./out"},
+		 {"name": "r2", "type": "s3", "enabled": true, "endpoint": "https://r2.example.com", "bucket": "b", "public_base_url": "https://cdn.example.com"}`, 1)
+	_, err := Load(writeConfig(t, body))
+	if err == nil || !strings.Contains(err.Error(), "no credentials") {
+		t.Fatalf("expected a missing-credentials error, got: %v", err)
+	}
+}
+
+func TestValidateResolvesBucketCredentialsFromEnv(t *testing.T) {
+	t.Setenv("MF_TEST_AK", "ak-from-env")
+	t.Setenv("MF_TEST_SK", "sk-from-env")
+	body := strings.Replace(validConfigJSON,
+		`{"name": "local", "type": "local", "enabled": true, "public_base_url": "http://127.0.0.1:8080", "local_dir": "./out"}`,
+		`{"name": "local", "type": "local", "enabled": true, "public_base_url": "http://127.0.0.1:8080", "local_dir": "./out"},
+		 {"name": "r2", "type": "s3", "enabled": true, "endpoint": "https://r2.example.com", "bucket": "b", "public_base_url": "https://cdn.example.com", "access_key_env": "MF_TEST_AK", "secret_key_env": "MF_TEST_SK"}`, 1)
+	cfg, err := Load(writeConfig(t, body))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if got := cfg.Buckets[1].ResolvedAccessKey(); got != "ak-from-env" {
+		t.Fatalf("resolved access key = %q, want ak-from-env", got)
+	}
+}
+
+func TestValidateRejectsServeDirThatNoBucketWrites(t *testing.T) {
+	// The classic deployment bug: the provider publishes into ./out but serves ./other, so every
+	// client gets a 404 while /healthz says ok.
+	body := strings.Replace(validConfigJSON, `"http_listen": ""`, `"http_listen": ":8080", "http_serve_dir": "./other"`, 1)
+	_, err := Load(writeConfig(t, body))
+	if err == nil || !strings.Contains(err.Error(), "http_serve_dir") {
+		t.Fatalf("expected a serve_dir error, got: %v", err)
+	}
+
+	ok := strings.Replace(validConfigJSON, `"http_listen": ""`, `"http_listen": ":8080", "http_serve_dir": "./out/"`, 1)
+	cfg, err := Load(writeConfig(t, ok))
+	if err != nil {
+		t.Fatalf("serve_dir pointing at a bucket local_dir should be accepted: %v", err)
+	}
+	if cfg.Server.HTTPServeDir != "out" && cfg.Server.HTTPServeDir != "./out" {
+		t.Fatalf("serve_dir = %q, want it cleaned to the bucket local_dir", cfg.Server.HTTPServeDir)
+	}
+}
+
+func TestValidateDefaultsWorkerIDToTheSameValueAsDefaultConfig(t *testing.T) {
+	path := writeConfig(t, strings.Replace(validConfigJSON, `"namespace": "minecraft"`, `"namespace": "minecraft", "worker_id": ""`, 1))
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.Server.WorkerID != DefaultConfig().Server.WorkerID {
+		t.Fatalf("worker_id default = %q, want %q", cfg.Server.WorkerID, DefaultConfig().Server.WorkerID)
+	}
+}
+
+func TestValidateDefaultsConcurrencyToTheSameValueAsDefaultConfig(t *testing.T) {
+	path := writeConfig(t, strings.Replace(validConfigJSON, `"whitelist"`, `"concurrency": 0, "whitelist"`, 1))
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.Mojang.Concurrency != DefaultConfig().Mojang.Concurrency {
+		t.Fatalf("concurrency default = %d, want %d", cfg.Mojang.Concurrency, DefaultConfig().Mojang.Concurrency)
+	}
+}

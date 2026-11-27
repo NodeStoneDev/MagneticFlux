@@ -1,6 +1,6 @@
 {
   "server": {
-    "worker_id": "compass-worker-hk-01",
+    "worker_id": "magneticflux-worker-01",
     "namespace": "minecraft",
     "poll_interval": "10m",
     "http_listen": ":8080",
@@ -29,7 +29,7 @@
       ],
       "exact_versions": [],
       "max_major_groups": 2,
-      "max_versions_per_major": 2
+      "max_versions_per_major": 0
     }
   },
   "packer": {

@@ -191,6 +191,12 @@ func (s *ProviderService) SyncOnce(ctx context.Context, forcePublish bool) (bool
 
 	groups := mojang.FilterAndGroupVersions(&manifest, s.cfg.Mojang.Whitelist)
 	log.Printf("[Filter] Whitelist matched %d major version group(s)", len(groups))
+	if len(groups) == 0 {
+		// Publishing here would delete every torrent from every client's cache (the manifest lists
+		// no hashes, so the client drops everything it saved) and sign it as a legitimate update.
+		// A whitelist that matches nothing is almost always a typo in a version id.
+		return false, s.store.Revision(), fmt.Errorf("whitelist matched no major version group: check whitelist.allow_types/major_versions/exact_versions against %s. Refusing to publish an empty manifest over existing torrents", s.cfg.Mojang.ManifestURL)
+	}
 
 	configDigest := s.packerConfigDigest()
 

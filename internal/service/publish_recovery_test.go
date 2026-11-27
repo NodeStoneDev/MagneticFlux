@@ -232,3 +232,62 @@ func TestForeignNamespaceManifestIsRejected(t *testing.T) {
 		t.Fatalf("a manifest with a foreign namespace must be refused")
 	}
 }
+
+// TestZeroMatchedGroupsRefusesToPublish is the regression test for a fresh deployment whose
+// whitelist matches nothing (a typo in a major version). It used to publish and sign an empty
+// manifest, which every client treats as "drop all cached torrents".
+func TestZeroMatchedGroupsRefusesToPublish(t *testing.T) {
+	srv := newTinyUpstream(t)
+	tmpDir := t.TempDir()
+	outDir := filepath.Join(tmpDir, "output", "only")
+
+	cfg := tinyConfig(t, tmpDir, srv.URL+"/mc/game/version_manifest_v2.json", []config.BucketConfig{{
+		Name:          "only",
+		Type:          "local",
+		Enabled:       true,
+		LocalDir:      outDir,
+		PublicBaseURL: "https://only.example.com",
+	}})
+	cfg.Mojang.Whitelist.MajorVersions = []string{"1.99"}
+
+	svc, err := NewProviderService(cfg)
+	if err != nil {
+		t.Fatalf("NewProviderService: %v", err)
+	}
+	svc.SetAllowPrivateEgress(true)
+	updated, rev, err := svc.SyncOnce(context.Background(), false)
+	if err == nil {
+		t.Fatal("expected SyncOnce to refuse publishing an empty manifest")
+	}
+	if !strings.Contains(err.Error(), "matched no major version group") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if updated {
+		t.Fatal("updated must be false when nothing was published")
+	}
+	if rev != 0 {
+		t.Fatalf("revision = %d, want 0: a refused cycle must not advance it", rev)
+	}
+	manifestPath := filepath.Join(outDir, "v010", "minecraft", "latest.json")
+	if _, statErr := os.Stat(manifestPath); statErr == nil {
+		t.Fatalf("%s must not exist after a refused cycle", manifestPath)
+	}
+
+	// The same provider must still work once the whitelist matches something.
+	cfg.Mojang.Whitelist.MajorVersions = []string{"1.21"}
+	svc2, err := NewProviderService(cfg)
+	if err != nil {
+		t.Fatalf("NewProviderService (fixed whitelist): %v", err)
+	}
+	svc2.SetAllowPrivateEgress(true)
+	updated, rev, err = svc2.SyncOnce(context.Background(), false)
+	if err != nil {
+		t.Fatalf("SyncOnce with a matching whitelist: %v", err)
+	}
+	if !updated || rev == 0 {
+		t.Fatalf("expected a publish, got updated=%v rev=%d", updated, rev)
+	}
+	if _, statErr := os.Stat(manifestPath); statErr != nil {
+		t.Fatalf("manifest should exist after a successful cycle: %v", statErr)
+	}
+}

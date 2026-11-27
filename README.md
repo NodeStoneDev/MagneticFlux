@@ -58,6 +58,16 @@ cp configs/config.example.json configs/config.json
 
 > 配置文件缺失时服务会直接退出，不再回落到内置默认配置——默认配置对应全量 Mojang 目录（约 900 个版本、上百 GiB），静默回落在容器里表现为「启动成功但疯狂下载」。
 
+配置校验是**严格**的：拼错的键名、写错的时长、错的类型都会让进程带着明确错误退出，而不是被静默忽略后按默认值继续跑。几条容易踩的：
+
+* `whitelist` 的 `allow_types`、`major_versions`、`exact_versions` 不能全空——全空等于「所有类型」，也就是当前 926 个版本、约 126 GiB 下载量。
+* `max_versions_per_major` 默认 `0`（该大版本下所有小版本）。协议要求一个大版本种子覆盖其全部小版本；设成 `2` 只会让客户端请求 `1.21.1` 时查不到而回退直连。
+* `major_versions` 的条目数不能超过 `max_major_groups`（`0` = 不限），超出会报错而不是静默丢弃。
+* 每个桶的 `name` 必须唯一；`local` 桶的 `local_dir` 必须唯一；`http_listen` 非空时 `http_serve_dir` 必须是某个本地桶的 `local_dir`，否则内置 HTTP 服务会对所有已发布文件回 404。
+* `namespace` 只允许 `[a-z0-9._-]`，且不能含 `..`（它会成为每个桶下的目录名）。
+* `piece_length` 必须是 2 的幂、不小于 16384、不大于 16777216。
+* `ns_mirrors` 是**合并**语义：写 `{}` 不会清空内置镜像列表，要清空请显式写 `null`（`trackers: []` 则会真正清空）。
+
 ### 2. 启动容器
 
 ```bash
@@ -83,6 +93,8 @@ go build -o magneticflux ./cmd/provider
 
 # 手动生成一对新的 Minisign 密钥
 ./magneticflux -keygen ./data/keys/minisign.key
+# 目标路径已存在时会被拒绝；确实要覆盖旧密钥再加 -keygen-force（旧私钥会被销毁，
+# 客户端在拿到新公钥之前会拒收所有新签名）
 
 # 打印当前签名密钥的 key id 与指纹，并核对它是否与 state.json 里固定的公钥一致（不一致退出码为 1）
 ./magneticflux -config ./configs/config.json -keycheck
