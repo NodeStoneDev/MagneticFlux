@@ -8,15 +8,29 @@ on:
 permissions:
   contents: read
 
+env:
+  # The `go` directive in go.mod is the *language floor*, not the toolchain to ship. Building every
+  # job with the floor pins the binary — and every stdlib CVE scan — to an old release: go1.22.12
+  # alone reports a dozen net/http and crypto/x509 advisories that were fixed in 1.26. Ship what is
+  # current, and prove the floor still compiles in the matrix below.
+  GO_STABLE: stable
+  GO_FLOOR: "1.22.x"
+
 jobs:
   test:
-    name: build / vet / test
+    name: build / vet / test (${{ matrix.go }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Floor + current. The floor row is what tells us a contributor on an old toolchain can still
+        # build; the stable row is what we actually ship.
+        go: ["1.22.x", "stable"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version: ${{ matrix.go }}
           check-latest: true
       - name: Verify formatting
         run: |
@@ -31,6 +45,7 @@ jobs:
       - name: Test (race)
         run: go test -race -count=1 ./...
       - name: Coverage
+        if: matrix.go == 'stable'
         run: |
           go test -coverprofile=coverage.out ./...
           go tool cover -func=coverage.out | tail -1
@@ -42,7 +57,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version: stable
       # Every fuzz target gets a short run so a regression in a hand written parser is caught on the
       # commit that introduces it, not months later. Longer runs are a local/cron concern.
       - name: Fuzz bencode and NormalizeURL
@@ -57,7 +72,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version: stable
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v6
         with:

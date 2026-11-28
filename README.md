@@ -102,6 +102,8 @@ docker build --build-arg GO_VERSION=1.22 \
 
 ## 本地编译与命令行参数
 
+`go.mod` 里的 `go 1.22` 是**语言下限**，不是要发货的工具链：标准库会被静态链进二进制，用旧的小版本构建等于把那个小版本的 `net/http`、`crypto/x509` 公告一起发出去。CI 因此分两路——`1.22.x` 只验证下限仍可编译，其余 job（测试、fuzz、lint、govulncheck）跑 `stable`；Docker 镜像的 `GO_VERSION` 默认取当前版本（见 Dockerfile 注释）。
+
 ```bash
 # 运行全部单元测试与端到端测试
 go test -v ./...

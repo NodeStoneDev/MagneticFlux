@@ -2,10 +2,11 @@
 
 # Stage 1: build a statically linked binary.
 #
-# GO_VERSION must be >= the `go` directive in go.mod; the two are kept in step deliberately so a
-# local `go build` and the image cannot disagree about the language version. Pin the base image by
-# digest for a hermetic build, e.g. golang:1.22-alpine@sha256:<digest>.
-ARG GO_VERSION=1.22
+# GO_VERSION must be >= the `go` directive in go.mod (that directive is the language floor, not the
+# toolchain to ship). Keep it on a current release: the stdlib is linked into the binary, so building
+# on an old minor ships that minor's net/http and crypto/x509 advisories. Pin the base image by digest
+# for a hermetic build, e.g. golang:1.27-alpine@sha256:<digest>.
+ARG GO_VERSION=1.27
 FROM golang:${GO_VERSION}-alpine AS builder
 
 # VERSION is stamped into the binary so `magneticflux -version` and the startup log identify the
