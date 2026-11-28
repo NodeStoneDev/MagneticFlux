@@ -432,7 +432,7 @@ func sampleDigest(path string, size int64) (string, error) {
 	if size < head {
 		head = size
 	}
-	if _, err := io.CopyN(h, f, head); err != nil && err != io.EOF {
+	if _, err := io.CopyN(h, f, head); err != nil && !errors.Is(err, io.EOF) {
 		return "", err
 	}
 	if size > window {

@@ -57,7 +57,7 @@ func buildValue(raw []byte, depth int) any {
 	case 0:
 		return string(raw[1:])
 	case 1:
-		return int64(int64(raw[0])<<16 | int64(raw[len(raw)-1]))
+		return int64(raw[0])<<16 | int64(raw[len(raw)-1])
 	case 2:
 		items := make([]any, 0, len(raw)%3)
 		for i := 1; i < len(raw) && len(items) < 3; i += 2 {

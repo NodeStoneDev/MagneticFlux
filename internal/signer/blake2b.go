@@ -41,6 +41,9 @@ type blake2b struct {
 }
 
 func newBlake2b(outLen int) *blake2b {
+	if outLen != 32 && outLen != 64 {
+		panic("blake2b: unsupported digest length")
+	}
 	b := &blake2b{outLen: outLen}
 	b.Reset()
 	return b
@@ -49,7 +52,7 @@ func newBlake2b(outLen int) *blake2b {
 func (b *blake2b) Reset() {
 	b.h = blake2bIV
 	// Parameter block: digest_length | key_length<<8 | fanout=1 | depth=1
-	b.h[0] ^= 0x01010000 ^ uint64(b.outLen)
+	b.h[0] ^= 0x01010000 ^ uint64(b.outLen) //nolint:gosec // outLen is 32 or 64, enforced by newBlake2b
 	b.n = 0
 	b.t = 0
 	b.buf = [blake2bBlockSize]byte{}
@@ -78,7 +81,7 @@ func (b *blake2b) Write(p []byte) (int, error) {
 
 func (b *blake2b) Sum() []byte {
 	// The final block is always processed with the "last block" flag, padded with zeros.
-	b.t += uint64(b.n)
+	b.t += uint64(b.n) //nolint:gosec // b.n counts buffered bytes, never negative
 	for i := b.n; i < blake2bBlockSize; i++ {
 		b.buf[i] = 0
 	}

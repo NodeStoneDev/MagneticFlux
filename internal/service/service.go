@@ -234,7 +234,7 @@ func (s *ProviderService) SyncOnce(ctx context.Context, forcePublish bool) (bool
 				})
 				continue
 			}
-			needsRepack = true
+			// Falling through repacks unconditionally; the flag is recomputed below.
 		}
 
 		log.Printf("[Packer] Resolving & downloading files for major group %s (%s), target versions: %v ...",
@@ -440,14 +440,6 @@ func (s *ProviderService) packerConfigDigest() string {
 		return ""
 	}
 	return sha256SumHex(raw)
-}
-
-func (s *ProviderService) bucketNames() []string {
-	names := make([]string, 0, len(s.buckets))
-	for _, bp := range s.buckets {
-		names = append(names, bp.Config.Name)
-	}
-	return names
 }
 
 // Health reports the publishing state for the /healthz endpoint.

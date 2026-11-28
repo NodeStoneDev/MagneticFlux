@@ -162,7 +162,7 @@ func publishBucket(
 		// signature is exactly the state this provider must never record as published.
 		ok, err := bp.Storage.Exists(ctx, minisigRelPath)
 		if err != nil || !ok {
-			return fmt.Errorf("bucket %q (%s) signature %s is not readable after upload (err=%v, exists=%v)", bp.Config.Name, vb.VersionDir(), minisigRelPath, err, ok)
+			return fmt.Errorf("bucket %q (%s) signature %s is not readable after upload (err=%w, exists=%v)", bp.Config.Name, vb.VersionDir(), minisigRelPath, err, ok)
 		}
 	}
 	return nil

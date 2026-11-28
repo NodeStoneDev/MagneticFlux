@@ -226,9 +226,9 @@ func DefaultConfig() *Config {
 	}
 }
 
-// Load reads and validates a JSON configuration file. Unknown keys are rejected: a mistyped
-// "whitelst" or "piece_lenght" used to be dropped silently and the built-in default was used
-// instead, which is indistinguishable from a working configuration until the bill arrives.
+// Load reads and validates a JSON configuration file. Unknown keys are rejected: a mistyped key
+// used to be dropped silently and the built-in default was used instead, which is
+// indistinguishable from a working configuration until the bill arrives.
 func Load(path string) (*Config, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {

@@ -35,3 +35,20 @@ issues:
     - text: "G101"
       linters:
         - gosec
+    # SHA-1 is mandated by the Mojang version manifest (every download carries a sha1 field); it is
+    # an integrity check against a trusted source, not a collision-resistance claim.
+    - text: "G401"
+      linters:
+        - gosec
+    - text: "G505"
+      linters:
+        - gosec
+    # Requests are built from URLs that come from the operator's config and the signed manifest,
+    # and the client's own egress guard (see downloader.newTransport) is the real control.
+    - text: "G107"
+      linters:
+        - gosec
+    # File modes are written as 0o644/0o755 on purpose: the data directory is shared with a seeder.
+    - text: "G306"
+      linters:
+        - gosec

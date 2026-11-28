@@ -61,7 +61,9 @@ jobs:
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v6
         with:
-          version: latest
+          # Pinned on purpose: v2 rewrote the configuration format, and a floating tag would turn
+          # that rewrite into a red build on an unrelated commit.
+          version: v1.64.8
       - name: govulncheck
         run: |
           go install golang.org/x/vuln/cmd/govulncheck@latest

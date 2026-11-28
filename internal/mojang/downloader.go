@@ -140,7 +140,7 @@ func (e *Engine) newTransport() *http.Transport {
 			}
 			host, _, err := net.SplitHostPort(address)
 			if err != nil {
-				return fmt.Errorf("%w: %v", ErrEgressBlocked, err)
+				return fmt.Errorf("%w: %w", ErrEgressBlocked, err)
 			}
 			ip := net.ParseIP(host)
 			if ip == nil {

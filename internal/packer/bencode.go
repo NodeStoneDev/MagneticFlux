@@ -28,10 +28,6 @@ func EncodeBencode(v any) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-func writeBencode(buf *bytes.Buffer, v any) error {
-	return writeBencodeDepth(buf, v, 0)
-}
-
 func writeBencodeDepth(buf *bytes.Buffer, v any, depth int) error {
 	if depth > maxBencodeDepth {
 		return fmt.Errorf("bencode: nesting depth exceeds %d", maxBencodeDepth)
