@@ -19,9 +19,17 @@ import (
 	"github.com/NodeStoneDev/magneticflux/internal/state"
 )
 
+// version is injected at link time:
+//
+//	go build -ldflags "-X main.version=1.2.3" ./cmd/provider
+//
+// "dev" means the binary was built without release metadata.
+var version = "dev"
+
 func main() {
 	var (
 		configPath   = flag.String("config", "./configs/config.json", "Path to configuration file (JSON)")
+		showVersion  = flag.Bool("version", false, "Print the build version and exit")
 		once         = flag.Bool("once", false, "Run a single poll-pack-publish cycle and exit")
 		forcePublish = flag.Bool("force-publish", false, "Force re-rendering and publishing NSCL even if no new Mojang version was added")
 		keygenOut    = flag.String("keygen", "", "Generate a new Minisign keypair at the specified private key path and exit")
@@ -29,6 +37,11 @@ func main() {
 		keyCheck     = flag.Bool("keycheck", false, "Print the signing key fingerprint and verify it matches the key pinned in the state file, then exit")
 	)
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Printf("magneticflux %s\n", version)
+		return
+	}
 
 	if *keygenOut != "" {
 		pubPath := *keygenOut + ".pub"
@@ -99,8 +112,8 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to initialize ProviderService: %v", err)
 	}
-	log.Printf("[Main] Initialized NodeStone Compass Provider (worker=%s, namespace=%s, piece_length=%d, protocols=%v)",
-		cfg.Server.WorkerID, cfg.Server.Namespace, cfg.Packer.PieceLength, cfg.Protocols.Enabled)
+	log.Printf("[Main] Initialized MagneticFlux %s (worker=%s, namespace=%s, piece_length=%d, protocols=%v)",
+		version, cfg.Server.WorkerID, cfg.Server.Namespace, cfg.Packer.PieceLength, cfg.Protocols.Enabled)
 	log.Printf("[Main] Minisign Public Key: %s", svc.PublicKeyString())
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

@@ -3,6 +3,8 @@ magneticflux
 *.exe
 *.out
 *.test
+/dist/
+coverage.out
 
 # Runtime data & keys
 /data/

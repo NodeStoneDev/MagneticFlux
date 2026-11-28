@@ -44,11 +44,10 @@ type CachedFileMerkle struct {
 }
 
 type StateData struct {
-	Revision           int64                       `json:"revision"`
-	PublishedRevision  int64                       `json:"published_revision"`
-	LastManifestSHA256 string                      `json:"last_manifest_sha256"`
-	MajorGroups        map[string]MajorGroupRecord `json:"major_groups"`
-	MerkleCache        map[string]CachedFileMerkle `json:"merkle_cache"` // key: relative file path "<host>/<path>"
+	Revision          int64                       `json:"revision"`
+	PublishedRevision int64                       `json:"published_revision"`
+	MajorGroups       map[string]MajorGroupRecord `json:"major_groups"`
+	MerkleCache       map[string]CachedFileMerkle `json:"merkle_cache"` // key: relative file path "<host>/<path>"
 	// PublishPending is set before a revision is uploaded and cleared only after every bucket
 	// accepted it. Without it "revision advanced" and "published" are the same bit, so one failed
 	// upload silences every later cycle.
@@ -160,12 +159,6 @@ func isLowerHex64(s string) bool {
 		}
 	}
 	return true
-}
-
-func (s *Store) Save() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.saveLocked()
 }
 
 func (s *Store) saveLocked() error {
@@ -321,11 +314,10 @@ func (s *Store) PinSigningKey(key string) error {
 	return nil
 }
 
-func (s *Store) NextRevision(lastManifestSHA string) (int64, error) {
+func (s *Store) NextRevision() (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.data.Revision++
-	s.data.LastManifestSHA256 = lastManifestSHA
 	if err := s.saveLocked(); err != nil {
 		return 0, err
 	}

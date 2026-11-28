@@ -36,7 +36,8 @@ func (b *Builder) NSCLRelativePath(namespace string) string {
 	return fmt.Sprintf("v010/%s/latest.json", namespace)
 }
 
-// NSCLDocument matches the exact JSON schema in PROTOCOL_SPECIFICATION.md Section 2 & 4.
+// NSCLDocument matches the NCP v0.10 manifest schema defined by
+// docs/PROTOCOL_SPECIFICATION.md in NodeStoneDev/Compass (sections 2 and 4).
 type NSCLDocument struct {
 	FileType     string      `json:"filetype"`
 	Namespace    string      `json:"namespace"`

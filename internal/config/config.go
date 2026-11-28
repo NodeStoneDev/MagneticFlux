@@ -19,8 +19,12 @@ import (
 const (
 	// DefaultWorkerID is the identity written into generatedBy and recorded in the state file.
 	DefaultWorkerID = "magneticflux-worker-01"
-	// DefaultNamespace is the Compass namespace published when none is configured.
+	// DefaultNamespace is the NCP namespace published when none is configured.
 	DefaultNamespace = "minecraft"
+
+	// DefaultAssetsBaseURL serves Mojang asset objects. It used to be hard-coded inside the
+	// downloader, which made mirrors and offline tests impossible without calling into Go code.
+	DefaultAssetsBaseURL = "https://resources.download.minecraft.net"
 
 	// DefaultConcurrency matches DefaultConfig().Mojang.Concurrency, so an unset value and a
 	// zeroed one behave the same instead of silently picking a third number.
@@ -80,6 +84,7 @@ type ProtocolsConfig struct {
 
 type MojangConfig struct {
 	ManifestURL    string          `json:"manifest_url"`
+	AssetsBaseURL  string          `json:"assets_base_url"` // Host serving asset objects; override to mirror or to point tests at a local server
 	Concurrency    int             `json:"concurrency"`
 	RequestTimeout string          `json:"request_timeout"`
 	MaxFilesPerVer int             `json:"max_files_per_version"` // Optional cap for testing (0 = unlimited, downloads all libraries + assets)
@@ -158,7 +163,9 @@ func (b BucketConfig) ResolvedSecretKey() string {
 	return b.SecretKey
 }
 
-// DefaultConfig returns a production-ready default configuration.
+// DefaultConfig returns the built-in defaults. They are a starting point, not a review badge:
+// the value list is deliberately minimal and both whitelist and buckets must be revisited for
+// a real deployment.
 func DefaultConfig() *Config {
 	return &Config{
 		Server: ServerConfig{
@@ -177,6 +184,7 @@ func DefaultConfig() *Config {
 		},
 		Mojang: MojangConfig{
 			ManifestURL:    "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json",
+			AssetsBaseURL:  DefaultAssetsBaseURL,
 			Concurrency:    DefaultConcurrency,
 			RequestTimeout: "60s",
 			MaxFilesPerVer: 0,
@@ -296,6 +304,12 @@ func (c *Config) Validate() error {
 
 	// --- mojang ---
 	if err := validateHTTPURL("mojang.manifest_url", c.Mojang.ManifestURL); err != nil {
+		return err
+	}
+	if strings.TrimSpace(c.Mojang.AssetsBaseURL) == "" {
+		c.Mojang.AssetsBaseURL = DefaultAssetsBaseURL
+	}
+	if err := validateHTTPURL("mojang.assets_base_url", c.Mojang.AssetsBaseURL); err != nil {
 		return err
 	}
 	if c.Mojang.Concurrency == 0 {

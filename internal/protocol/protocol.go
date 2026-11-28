@@ -51,7 +51,7 @@ type VersionBuilder interface {
 	// VersionDir returns the URL/directory prefix for this protocol version (e.g. "v010").
 	VersionDir() string
 
-	// FileType returns the NSCL filetype header (e.g. "nscl/v0.10", "nscl/v0.11").
+	// FileType returns the NSCL filetype header (currently "nscl/v0.10").
 	FileType() string
 
 	// TorrentRelativePath returns the relative path within the bucket where a torrent should be stored,

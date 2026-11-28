@@ -1,0 +1,18 @@
+# Build outputs and local state must never enter the build context: with ./data mounted, a naive
+# `docker build .` was sending roughly 3.6 GB of cached Mojang objects to the daemon.
+.git
+.github
+.gitignore
+.gocache
+.gomodcache
+.gotmp
+.data
+data
+configs/config.json
+dist
+*.md
+!README.md
+magneticflux
+magneticflux.exe
+*.zip
+*.log

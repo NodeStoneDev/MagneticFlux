@@ -274,7 +274,7 @@ func isAllZero(b []byte) bool {
 // prehashed-only half of the ecosystem.
 func (kp *KeyPair) Sign(message []byte, untrustedComment, trustedComment string) ([]byte, error) {
 	if untrustedComment == "" {
-		untrustedComment = "signature from NodeStone Compass Provider"
+		untrustedComment = "signature from MagneticFlux"
 	}
 	if trustedComment == "" {
 		trustedComment = "namespace:minecraft"

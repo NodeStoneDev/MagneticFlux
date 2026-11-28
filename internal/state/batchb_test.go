@@ -23,7 +23,7 @@ func TestPublishPendingSurvivesReload(t *testing.T) {
 	if s.PublishPending() {
 		t.Fatalf("a fresh store must not be pending")
 	}
-	rev, err := s.NextRevision("deadbeef")
+	rev, err := s.NextRevision()
 	if err != nil {
 		t.Fatalf("next revision: %v", err)
 	}
@@ -73,7 +73,7 @@ func TestPublishPendingSurvivesReload(t *testing.T) {
 // file: adopting must raise the stored revision to what the buckets already serve, never lower it.
 func TestAdoptRevisionOnlyMovesForward(t *testing.T) {
 	s, path := newStore(t)
-	if _, err := s.NextRevision("h1"); err != nil {
+	if _, err := s.NextRevision(); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.AdoptRevision(5); err != nil {

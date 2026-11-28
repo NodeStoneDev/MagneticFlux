@@ -63,6 +63,9 @@ func NewProviderService(cfg *config.Config) (*ProviderService, error) {
 		reqTimeout,
 		cfg.Mojang.MaxFilesPerVer,
 	)
+	if base := strings.TrimSpace(cfg.Mojang.AssetsBaseURL); base != "" {
+		engine.SetAssetsBaseURL(base)
+	}
 
 	kp, err := signer.LoadPrivateKey(cfg.Minisign.PrivateKeyPath, cfg.Minisign.AutoGenerate)
 	if err != nil {
@@ -159,10 +162,6 @@ func (s *ProviderService) reconcilePublishedRevisions(ctx context.Context) error
 
 func (s *ProviderService) PublicKeyString() string {
 	return s.keyPair.PublicKeyString()
-}
-
-func (s *ProviderService) SetAssetsBaseURL(url string) {
-	s.engine.SetAssetsBaseURL(url)
 }
 
 // SetAllowPrivateEgress lets downloads reach non-public addresses. Tests only; production
@@ -331,7 +330,7 @@ func (s *ProviderService) SyncOnce(ctx context.Context, forcePublish bool) (bool
 		return false, s.store.Revision(), err
 	}
 
-	newRev, err := s.store.NextRevision(manifestSHA)
+	newRev, err := s.store.NextRevision()
 	if err != nil {
 		return false, s.store.Revision(), fmt.Errorf("increment revision: %w", err)
 	}

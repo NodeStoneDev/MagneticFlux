@@ -72,12 +72,25 @@ cp configs/config.example.json configs/config.json
 * `packer.trackers` 必须至少有一个 tracker：magnet 链接必须带 `&tr=`，而没有任何 announce 的种子对「还没有 peer」的客户端毫无用处。桶级 `trackers` 不再支持——种子只构建一次，桶里若声明另一份 tracker 列表，就会和它自己分发的种子里的 announce 互相矛盾。
 * 桶的 `prefix` 会自动出现在 `delivery.url` 里（`https://cdn.example.com/<prefix>/v010/...`），与对象真正写入的键保持一致；`delivery.url` 指向 404 时客户端会静默回退直连 HTTPS，所以这条一旦不一致，P2P 分发看起来是开着的却从未生效。
 * 清单签名使用 Minisign 的**预哈希**算法（`ED`，对 BLAKE2b-512 摘要签名），与官方 CLI 默认一致；验签同时接受旧的 `Ed`，因此已发布的旧清单不会失效。
+* `mojang.assets_base_url` 默认 `https://resources.download.minecraft.net`，只有自建镜像或本地联调才需要改它。
+* 内置 HTTP 服务只用于本地验证；生产请把 `http_listen` 改到 `127.0.0.1:8080` 或用反代挡在前面——它没有任何鉴权。
 
 ### 2. 启动容器
 
 ```bash
 docker compose up -d --build
 ```
+
+`Dockerfile` 用两个 build arg 标识镜像：
+
+```bash
+# 语言版本必须与 go.mod 的 go 指令一致（当前 1.22），否则本地与镜像会用不同语言版本编译
+docker build --build-arg GO_VERSION=1.22 \
+             --build-arg VERSION="$(git describe --tags --always --dirty)" \
+             -t magneticflux:local .
+```
+
+镜像自带的 `HEALTHCHECK` 会请求 `/healthz`：发布未完成或上一次发布失败时容器直接进入 `unhealthy`，避免「容器是绿的但 CDN 上还是旧清单」。要可复现构建，请把基础镜像按 digest 固定（`golang:1.22-alpine@sha256:...`）。
 
 * 初次启动时，若 `./data/keys/minisign.key` 不存在且 `auto_generate: true`，服务端会自动生成一对 Minisign 密钥并将公钥保存在 `./data/keys/minisign.key.pub`（同时在容器启动日志中打印 `RW...` 公钥字符串，供客户端配置 `provider.minisign_keys`）。
 * 本地输出文件夹默认挂载在 `./data/output/local-http`，内置 HTTP 服务默认监听 `:8080`：
@@ -92,6 +105,11 @@ docker compose up -d --build
 ```bash
 # 运行全部单元测试与端到端测试
 go test -v ./...
+
+# 一条命令跑 CI 同款门禁（gofmt 检查 + go vet + go test）
+make verify
+
+# 其他常用目标：make build / make race / make cover / make lint / make vuln / make keys / make docker
 
 # 编译二进制文件
 go build -o magneticflux ./cmd/provider
@@ -109,6 +127,31 @@ go build -o magneticflux ./cmd/provider
 
 # 常驻守护进程运行
 ./magneticflux -config ./configs/config.json
+
+# 打印构建版本（发布产物由 -ldflags "-X main.version=..." 注入，未注入时为 dev）
+./magneticflux -version
 ```
 
 `/healthz` 不再恒返回 200：当存在未完成的发布（`publish_pending`）或上一次发布会话记录到错误时，返回 503 并输出 `status=degraded`、当前 `revision`、`published_revision` 与 `last_publish_error`，便于监控直接告警。
+
+---
+
+## 构建、测试与发布
+
+| 命令 | 作用 |
+| --- | --- |
+| `make verify` | CI 同款门禁：gofmt 检查 + `go vet` + `go test` |
+| `make race` | `go test -race`，并发路径改动后必跑 |
+| `make cover` | 生成 `coverage.out` 并打印总覆盖率 |
+| `make lint` | `golangci-lint`（需自行安装） |
+| `make vuln` | `govulncheck`（需自行安装） |
+| `make docker` | 带 `VERSION` 构建镜像 |
+
+CI（`.github/workflows/ci.yml`）在每次 push 与 PR 上跑四组任务：`test`（格式、vet、`-race` 测试、覆盖率）、`fuzz`（`FuzzEncodeBencodeRoundTrip` 与 `FuzzNormalizeURLDoesNotPanic` 各 20 秒）、`lint`（golangci-lint + govulncheck）、`docker`（真实构建镜像）。推送 `v*` 标签时 `.github/workflows/release.yml` 会先跑测试，再由 goreleaser 交叉编译 linux/darwin/windows（amd64、arm64、`386`，darwin 不出 `386`）并生成校验和。
+
+本地 fuzz 时若 `%TEMP%` 不可写，把 `TMP`/`TEMP`/`GOFUZZCACHE` 指到工作区内即可，例如：
+
+```bash
+TMP=./.gotmp TEMP=./.gotmp GOFUZZCACHE=./.gotmp/fuzzcache \
+  go test -run '^$' -fuzz FuzzNormalizeURLDoesNotPanic -fuzztime 30s ./internal/norm/
+```

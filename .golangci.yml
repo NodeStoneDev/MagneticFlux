@@ -1,0 +1,37 @@
+run:
+  timeout: 5m
+
+linters:
+  enable:
+    - errcheck
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+    - bodyclose
+    - errorlint
+    - gosec
+    - misspell
+    - nilerr
+    - noctx
+    - rowserrcheck
+    - sqlclosecheck
+    - unconvert
+    - wastedassign
+
+issues:
+  exclude-rules:
+    # Tests deliberately write to temporary directories and talk to loopback httptest servers.
+    - path: _test\.go
+      linters:
+        - gosec
+        - noctx
+    # G304 is "file path provided as taint input"; every path here comes from the operator's config,
+    # and the downloader bounds them with an explicit containment check.
+    - text: "G304"
+      linters:
+        - gosec
+    # The S3 client signs requests by hand, so credentials legitimately flow through local variables.
+    - text: "G101"
+      linters:
+        - gosec

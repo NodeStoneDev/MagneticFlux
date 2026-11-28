@@ -17,6 +17,7 @@
   },
   "mojang": {
     "manifest_url": "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json",
+    "assets_base_url": "https://resources.download.minecraft.net",
     "concurrency": 16,
     "request_timeout": "60s",
     "max_files_per_version": 0,
@@ -76,12 +77,12 @@
       "enabled": false,
       "endpoint": "https://<account_id>.r2.cloudflarestorage.com",
       "region": "auto",
-      "bucket": "nodestone-compass",
+      "bucket": "nodestone-magneticflux",
       "prefix": "",
       "access_key_env": "R2_ACCESS_KEY",
       "secret_key_env": "R2_SECRET_KEY",
       "force_path_style": true,
-      "public_base_url": "https://compass-r2.example.com",
+      "public_base_url": "https://magneticflux-r2.example.com",
       "inline_torrent": false
     },
     {
@@ -90,12 +91,12 @@
       "enabled": false,
       "endpoint": "https://s3.us-east-1.amazonaws.com",
       "region": "us-east-1",
-      "bucket": "nodestone-compass-us",
+      "bucket": "nodestone-magneticflux-us",
       "prefix": "",
       "access_key_env": "S3_ACCESS_KEY",
       "secret_key_env": "S3_SECRET_KEY",
       "force_path_style": false,
-      "public_base_url": "https://compass-us.example.com",
+      "public_base_url": "https://magneticflux-us.example.com",
       "inline_torrent": false
     }
   ]

@@ -168,10 +168,10 @@ func TestSaveLeavesNoStagingFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadStore: %v", err)
 	}
-	if _, err := s.NextRevision("deadbeef"); err != nil {
+	if _, err := s.NextRevision(); err != nil {
 		t.Fatalf("NextRevision: %v", err)
 	}
-	if _, err := s.NextRevision("feedface"); err != nil {
+	if _, err := s.NextRevision(); err != nil {
 		t.Fatalf("NextRevision: %v", err)
 	}
 

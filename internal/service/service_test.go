@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -180,9 +182,12 @@ func TestEndToEnd_MultiBucket_IncrementalPack(t *testing.T) {
 	s3Objects := make(map[string][]byte)
 	s3Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		auth := r.Header.Get("Authorization")
-		if !strings.HasPrefix(auth, "AWS4-HMAC-SHA256 Credential=test-ak/") {
+		// Assert the shape a real S3 would check: credential scope, the signed-header list and a
+		// full 64 hex signature. Asserting only the prefix let a signature truncated to 32 hex
+		// characters pass, which is exactly what the mutation audit flagged.
+		if !awsV4AuthorizationPattern.MatchString(auth) {
 			w.WriteHeader(http.StatusForbidden)
-			_, _ = w.Write([]byte("missing or invalid AWS4 signature"))
+			_, _ = w.Write([]byte("missing or invalid AWS4 signature: " + auth))
 			return
 		}
 		s3Mu.Lock()
@@ -196,6 +201,14 @@ func TestEndToEnd_MultiBucket_IncrementalPack(t *testing.T) {
 			}
 		case http.MethodPut:
 			body, _ := io.ReadAll(r.Body)
+			// The signature must cover the payload it is sent with; a client that hashed an empty
+			// body (or a stale body) would sail through a weaker mock.
+			sum := sha256.Sum256(body)
+			if got, want := r.Header.Get("X-Amz-Content-Sha256"), hex.EncodeToString(sum[:]); got != want {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = fmt.Fprintf(w, "payload hash mismatch: header=%q body=%q", got, want)
+				return
+			}
 			s3Objects[r.URL.Path] = body
 			w.WriteHeader(http.StatusOK)
 		default:
@@ -221,6 +234,7 @@ func TestEndToEnd_MultiBucket_IncrementalPack(t *testing.T) {
 	cfg.Storage.StateFile = stateFile
 	cfg.Protocols.Enabled = []string{"v010"}
 	cfg.Mojang.ManifestURL = upstreamSrv.URL + "/mc/game/version_manifest_v2.json"
+	cfg.Mojang.AssetsBaseURL = upstreamSrv.URL + "/assets"
 	cfg.Mojang.Whitelist = config.WhitelistConfig{
 		AllowTypes:    []string{"release"}, // Excludes snapshot 24w45a
 		MajorVersions: []string{"1.21"},
@@ -251,7 +265,7 @@ func TestEndToEnd_MultiBucket_IncrementalPack(t *testing.T) {
 			Enabled:        true,
 			Endpoint:       s3Srv.URL,
 			Region:         "auto",
-			Bucket:         "compass-r2",
+			Bucket:         "magneticflux-r2",
 			AccessKey:      "test-ak",
 			SecretKey:      "test-sk",
 			ForcePathStyle: true,
@@ -263,7 +277,6 @@ func TestEndToEnd_MultiBucket_IncrementalPack(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewProviderService failed: %v", err)
 	}
-	svc.SetAssetsBaseURL(upstreamSrv.URL + "/assets")
 	// The end-to-end test talks to loopback httptest servers; production keeps the egress guard on.
 	svc.SetAllowPrivateEgress(true)
 
@@ -354,9 +367,9 @@ func TestEndToEnd_MultiBucket_IncrementalPack(t *testing.T) {
 
 	// Verify S3 bucket received v010 objects with its own public_base_url ("https://r2-cdn.nodestone.io")
 	s3Mu.Lock()
-	s3NSCLBytes, ok := s3Objects["/compass-r2/v010/minecraft/latest.json"]
-	s3SigBytes, okSig := s3Objects["/compass-r2/v010/minecraft/latest.json.minisig"]
-	_, okTorrent := s3Objects[fmt.Sprintf("/compass-r2/v010/minecraft/torrents/%s.torrent", hashCycle1)]
+	s3NSCLBytes, ok := s3Objects["/magneticflux-r2/v010/minecraft/latest.json"]
+	s3SigBytes, okSig := s3Objects["/magneticflux-r2/v010/minecraft/latest.json.minisig"]
+	_, okTorrent := s3Objects[fmt.Sprintf("/magneticflux-r2/v010/minecraft/torrents/%s.torrent", hashCycle1)]
 	s3Mu.Unlock()
 	if !ok || !okSig || !okTorrent {
 		t.Fatalf("S3 bucket missing expected objects (nscl=%v, sig=%v, torrent=%v)", ok, okSig, okTorrent)
@@ -415,3 +428,8 @@ func TestEndToEnd_MultiBucket_IncrementalPack(t *testing.T) {
 		t.Errorf("expected version_manifest_v2.json NSFID %s in nsci.raw_kv", manifestNSFID)
 	}
 }
+
+// awsV4AuthorizationPattern is the shape a real S3 endpoint accepts: a credential scope, a
+// SignedHeaders list, and a 64 hex (32 byte) signature.
+var awsV4AuthorizationPattern = regexp.MustCompile(
+	`^AWS4-HMAC-SHA256 Credential=test-ak/\d{8}/[^/]+/s3/aws4_request, SignedHeaders=[a-z0-9;-]+, Signature=[0-9a-f]{64}$`)

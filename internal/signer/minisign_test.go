@@ -28,7 +28,7 @@ func TestMinisignGenerateSignVerify(t *testing.T) {
 
 	msg := []byte(`{"filetype":"nscl/v0.10","namespace":"minecraft","revision":1}`)
 	wantTrusted := "namespace:minecraft revision:1 date:2026-11-25T00:00:00Z bucket:local-http"
-	minisig, err := loadedKP.Sign(msg, "compass-worker-hk-01", wantTrusted)
+	minisig, err := loadedKP.Sign(msg, "magneticflux-worker-01", wantTrusted)
 	if err != nil {
 		t.Fatalf("Sign failed: %v", err)
 	}
