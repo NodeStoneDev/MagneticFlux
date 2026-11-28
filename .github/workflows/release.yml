@@ -17,12 +17,17 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          # The released binary links the stdlib, so it must be built with a current release rather
+          # than the language floor declared in go.mod — building on go1.22 would ship go1.22's
+          # net/http and crypto/x509 advisories inside every artifact.
+          go-version: stable
+          check-latest: true
       - name: Test before releasing
         run: go test -count=1 ./...
       - uses: goreleaser/goreleaser-action@v6
         with:
-          version: latest
+          # v2 only: the config in .goreleaser.yaml uses the v2 schema.
+          version: "~> v2"
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
