@@ -53,14 +53,20 @@ func buildValue(raw []byte, depth int) any {
 	if depth > 3 || len(raw) == 0 {
 		return string(raw)
 	}
+	// fanout bounds how many children a level may look at. Without it the harness itself is
+	// exponential: a run of identical bytes made every dict key collide, so the "at most two
+	// entries" guard never fired and each of the n-1 suffixes was expanded in full. Fuzzing then
+	// reports "process hung" — a bug in this file, not in the encoder.
+	const fanout = 4
+
 	switch raw[0] % 4 {
 	case 0:
 		return string(raw[1:])
 	case 1:
 		return int64(raw[0])<<16 | int64(raw[len(raw)-1])
 	case 2:
-		items := make([]any, 0, len(raw)%3)
-		for i := 1; i < len(raw) && len(items) < 3; i += 2 {
+		items := make([]any, 0, 3)
+		for i := 1; i < len(raw) && len(items) < 3 && i <= fanout; i += 2 {
 			end := i + 2
 			if end > len(raw) {
 				end = len(raw)
@@ -70,8 +76,10 @@ func buildValue(raw []byte, depth int) any {
 		return items
 	default:
 		dict := make(map[string]any, 2)
-		for i := 1; i < len(raw) && len(dict) < 2; i++ {
-			dict[string(raw[i])] = buildValue(raw[i:], depth+1)
+		for i := 1; i < len(raw) && len(dict) < 2 && i <= fanout; i++ {
+			// Derive the key from the position, not from the byte: identical bytes must still
+			// produce two distinct keys so the loop bound actually terminates.
+			dict[strconv.Itoa(i)] = buildValue(raw[i:], depth+1)
 		}
 		return dict
 	}
