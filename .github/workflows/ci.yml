@@ -66,19 +66,36 @@ jobs:
           go test -run '^$' -fuzz FuzzNormalizeURLDoesNotPanic -fuzztime 20s ./internal/norm/
 
   lint:
-    name: lint / vuln
+    name: golangci-lint
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: stable
+          # golangci-lint v1.64.8 parses export data written by the toolchain it was built with, and
+          # it cannot read Go 1.27's ("export data version 5 is greater than maximum supported
+          # version 2"). Static analysis does not need the shipping toolchain, so run it on the
+          # language floor that the linter understands and leave `stable` to the test and vuln jobs.
+          go-version: "1.22.x"
+          check-latest: true
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v6
         with:
           # Pinned on purpose: v2 rewrote the configuration format, and a floating tag would turn
           # that rewrite into a red build on an unrelated commit.
           version: v1.64.8
+
+  vuln:
+    name: vuln
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          # Advisory data is about the stdlib that ships, so this has to be the current release, not
+          # the language floor.
+          go-version: stable
+          check-latest: true
       - name: govulncheck
         run: |
           go install golang.org/x/vuln/cmd/govulncheck@latest
