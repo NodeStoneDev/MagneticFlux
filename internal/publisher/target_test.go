@@ -29,6 +29,10 @@ func (f *flakyStorage) Exists(_ context.Context, _ string) (bool, error) { retur
 
 func (f *flakyStorage) GetObject(_ context.Context, _ string) ([]byte, error) { return nil, nil }
 
+func (f *flakyStorage) DeleteObject(_ context.Context, _ string) error { return nil }
+
+func (f *flakyStorage) ListObjects(_ context.Context, _ string) ([]string, error) { return nil, nil }
+
 // TestPutWithRetryAbsorbsTransientFailures: a manifest published without its signature is a
 // permanent break for every client, so a transient write failure must not end the cycle.
 func TestPutWithRetryAbsorbsTransientFailures(t *testing.T) {

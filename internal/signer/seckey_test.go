@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/binary"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -204,4 +205,62 @@ func repairChk(b []byte) []byte {
 	out := append([]byte(nil), b...)
 	copy(out[126:158], secretKeyChecksum(out[0:2], out[54:62], out[62:126]))
 	return out
+}
+
+// The official CLI signs prehashed by default and rust clients refuse legacy signatures outright,
+// so the provider must emit "ED" while still being able to verify an older "Ed" one.
+func TestSignEmitsPrehashedSignature(t *testing.T) {
+	kp, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("generate key pair: %v", err)
+	}
+	message := []byte(`{"filetype":"nscl/v0.10"}`)
+	sig, err := kp.Sign(message, "test", "namespace:minecraft")
+	if err != nil {
+		t.Fatalf("sign: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(sig)), "\n")
+	if len(lines) != 4 {
+		t.Fatalf("minisig should have 4 lines, got %d:\n%s", len(lines), sig)
+	}
+	raw, err := base64.StdEncoding.DecodeString(lines[1])
+	if err != nil {
+		t.Fatalf("decode signature line: %v", err)
+	}
+	if string(raw[0:2]) != "ED" {
+		t.Fatalf("signature algorithm = %q, want \"ED\" (prehashed)", string(raw[0:2]))
+	}
+	if _, err := Verify(kp.PublicKeyString(), message, sig); err != nil {
+		t.Fatalf("verify own signature: %v", err)
+	}
+}
+
+// A legacy "Ed" signature from an older release must still verify: rotating the algorithm must not
+// orphan manifests that are already published.
+func TestVerifyAcceptsLegacySignature(t *testing.T) {
+	kp, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("generate key pair: %v", err)
+	}
+	message := []byte(`{"filetype":"nscl/v0.10"}`)
+	trusted := "namespace:minecraft revision:1"
+
+	sig := ed25519.Sign(kp.PrivateKey, message)
+	sigBin := make([]byte, 74)
+	copy(sigBin[0:2], "Ed")
+	copy(sigBin[2:10], kp.KeyID[:])
+	copy(sigBin[10:74], sig)
+
+	global := ed25519.Sign(kp.PrivateKey, append(append([]byte(nil), sig...), []byte(trusted)...))
+	var out strings.Builder
+	fmt.Fprintf(&out, "untrusted comment: test\n%s\ntrusted comment: %s\n%s\n",
+		base64.StdEncoding.EncodeToString(sigBin), trusted, base64.StdEncoding.EncodeToString(global))
+
+	got, err := Verify(kp.PublicKeyString(), message, []byte(out.String()))
+	if err != nil {
+		t.Fatalf("legacy signature should verify: %v", err)
+	}
+	if got != trusted {
+		t.Fatalf("trusted comment = %q, want %q", got, trusted)
+	}
 }

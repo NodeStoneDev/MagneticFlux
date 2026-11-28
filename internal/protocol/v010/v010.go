@@ -1,6 +1,7 @@
 package v010
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -104,7 +105,10 @@ func (b *Builder) BuildNSCL(ctx *protocol.BuildContext, bucketOpts protocol.Buck
 		}
 
 		relTorrentPath := b.TorrentRelativePath(ctx.Namespace, hash)
-		torrentHTTPURL := fmt.Sprintf("%s/%s", baseURL, relTorrentPath)
+		// The object key inside the bucket carries the configured prefix, so the URL handed to
+		// clients must carry it too; otherwise every prefix != "" deployment serves a 404 here
+		// and clients silently fall back to direct HTTPS.
+		torrentHTTPURL := fmt.Sprintf("%s/%s", baseURL, joinObjectPath(bucketOpts.ObjectPrefix, relTorrentPath))
 
 		delivery := DeliveryBlock{
 			URL:      []string{torrentHTTPURL},
@@ -136,7 +140,34 @@ func (b *Builder) BuildNSCL(ctx *protocol.BuildContext, bucketOpts protocol.Buck
 		},
 	}
 
-	return json.MarshalIndent(doc, "", "  ")
+	// Encode without HTML escaping so that "&" stays a literal ampersand: the escaped \u0026 form
+	// is equivalent JSON but no longer byte-identical to the examples in the specification, which
+	// makes diffing a published manifest against the spec needlessly confusing.
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(doc); err != nil {
+		return nil, fmt.Errorf("encode nscl: %w", err)
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
+// joinObjectPath joins the bucket key prefix and a relative path without producing double slashes.
+func joinObjectPath(prefix, rel string) string {
+	prefix = strings.Trim(prefix, "/")
+	rel = strings.TrimPrefix(rel, "/")
+	if prefix == "" {
+		return rel
+	}
+	return prefix + "/" + rel
+}
+
+// queryEscape escapes a magnet parameter value using RFC 3986 style percent encoding. net/url's
+// QueryEscape encodes spaces as "+", which is legal in application/x-www-form-urlencoded but not
+// in a URI query, and some BitTorrent clients hand it to the filesystem verbatim.
+func queryEscape(s string) string {
+	return strings.ReplaceAll(url.QueryEscape(s), "+", "%20")
 }
 
 func buildMagnetURI(infoHashV2, displayName string, trackers []string) string {
@@ -145,13 +176,13 @@ func buildMagnetURI(infoHashV2, displayName string, trackers []string) string {
 	sb.WriteString(strings.ToLower(infoHashV2))
 	if displayName != "" {
 		sb.WriteString("&dn=")
-		sb.WriteString(url.QueryEscape(displayName))
+		sb.WriteString(queryEscape(displayName))
 	}
 	for _, tr := range trackers {
 		trimmed := strings.TrimSpace(tr)
 		if trimmed != "" {
 			sb.WriteString("&tr=")
-			sb.WriteString(url.QueryEscape(trimmed))
+			sb.WriteString(queryEscape(trimmed))
 		}
 	}
 	return sb.String()

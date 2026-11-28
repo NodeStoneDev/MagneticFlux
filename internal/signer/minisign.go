@@ -267,8 +267,11 @@ func isAllZero(b []byte) bool {
 // Line 3: trusted comment: <trustedComment>
 // Line 4: Base64( Ed25519_Sign(Signature(64B) || []byte(trustedComment)) )
 //
-// The legacy ("Ed") algorithm is used so that existing verifiers which reject prehashed
-// signatures keep working; Verify accepts both.
+// The prehashed ("ED") algorithm is used, matching the official CLI default
+// (`minisign -S`, i.e. SIGALG_HASHED). Verifiers that only implement the legacy "Ed" form reject
+// these signatures, but the reverse is far worse: `rust` clients such as rust-minisign-verify fail
+// closed with UnsupportedLegacyMode on "Ed", so a legacy signature is unusable for the whole
+// prehashed-only half of the ecosystem.
 func (kp *KeyPair) Sign(message []byte, untrustedComment, trustedComment string) ([]byte, error) {
 	if untrustedComment == "" {
 		untrustedComment = "signature from NodeStone Compass Provider"
@@ -284,11 +287,10 @@ func (kp *KeyPair) Sign(message []byte, untrustedComment, trustedComment string)
 		return nil, errors.New("trusted comment must not contain line breaks")
 	}
 
-	sig := ed25519.Sign(kp.PrivateKey, message)
+	sig := ed25519.Sign(kp.PrivateKey, blake2b512(message))
 
 	sigBin := make([]byte, 74)
-	sigBin[0] = 'E'
-	sigBin[1] = 'd'
+	copy(sigBin[0:2], sigAlgHashed)
 	copy(sigBin[2:10], kp.KeyID[:])
 	copy(sigBin[10:74], sig)
 	sigB64 := base64.StdEncoding.EncodeToString(sigBin)

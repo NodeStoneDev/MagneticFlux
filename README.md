@@ -19,6 +19,8 @@ A Compass Provider —— 基于 [NodeStone Compass Protocol (NCP)](https://gith
    * 支持 `local`（本地输出文件夹 HTTP Delivery，配套内置可选 HTTP 静态服务器或对接外部 Nginx/Caddy）与 `s3`（AWS Signature V4，兼容 Cloudflare R2、AWS S3、阿里云 OSS、腾讯云 COS、MinIO）。
    * **每个桶拥有独立的 `public_base_url`**：服务端为每个桶分别渲染包含该桶专属 `delivery.url` 的 `latest.json`，并分别执行 Ed25519 Minisign 签名生成对应的 `latest.json.minisig`。
    * 严格遵循「先输出/上传 `.torrent` 种子文件，后写入 `latest.json`，最后写入 `latest.json.minisig`」的发布顺序（签名上传失败会重试三次并回读确认可读）。
+   * **已知且被接受的取舍**：`latest.json` 与 `latest.json.minisig` 是两次独立的写入，不是原子操作，因此在写入这对文件之间存在毫秒级窗口，客户端可能读到「新清单 + 旧签名」而被验签拒绝。这个窗口无法用对象存储的两次 PUT 消除；客户端有冷却重试，重试即可恢复，故本项目明确接受该现状，不做内容寻址或多版本指针。若要彻底消除，需要在 CDN 层做原子切换（例如 `latest-<revision>.json` + 单对象指针），属于部署侧决定。
+   * 发布成功后会清理桶内该协议目录下**清单已不再引用**的旧 `.torrent`（NCP 要求服务端退役旧种子）；清理是尽力而为，失败只记 WARNING，不会把已成功的发布判为失败。
   * 发布是「未完成即重试」语义：每轮开始前先把 `publish_pending` 落盘，只有全部桶都上传成功才清除；因此某个桶失败后，后续轮次会持续重试，而不是永远停在旧清单上。
   * 启动时会回读各桶已经在线上的 `latest.json`：若其 `revision` 大于本地 `state.json` 记录（例如状态文件丢失或从旧备份恢复），会自动采用线上更大的 revision 并安排下一次发布，避免发布比客户端已缓存版本更小的 revision 而被整份拒收；若线上清单属于其它 `namespace`，则直接报错退出。
 
@@ -66,7 +68,10 @@ cp configs/config.example.json configs/config.json
 * 每个桶的 `name` 必须唯一；`local` 桶的 `local_dir` 必须唯一；`http_listen` 非空时 `http_serve_dir` 必须是某个本地桶的 `local_dir`，否则内置 HTTP 服务会对所有已发布文件回 404。
 * `namespace` 只允许 `[a-z0-9._-]`，且不能含 `..`（它会成为每个桶下的目录名）。
 * `piece_length` 必须是 2 的幂、不小于 16384、不大于 16777216。
-* `ns_mirrors` 是**合并**语义：写 `{}` 不会清空内置镜像列表，要清空请显式写 `null`（`trackers: []` 则会真正清空）。
+* `ns_mirrors` 是**合并**语义：写 `{}` 不会清空内置镜像列表，要清空请显式写 `null`（`trackers: []` 则会真正清空，但见下一条）。
+* `packer.trackers` 必须至少有一个 tracker：magnet 链接必须带 `&tr=`，而没有任何 announce 的种子对「还没有 peer」的客户端毫无用处。桶级 `trackers` 不再支持——种子只构建一次，桶里若声明另一份 tracker 列表，就会和它自己分发的种子里的 announce 互相矛盾。
+* 桶的 `prefix` 会自动出现在 `delivery.url` 里（`https://cdn.example.com/<prefix>/v010/...`），与对象真正写入的键保持一致；`delivery.url` 指向 404 时客户端会静默回退直连 HTTPS，所以这条一旦不一致，P2P 分发看起来是开着的却从未生效。
+* 清单签名使用 Minisign 的**预哈希**算法（`ED`，对 BLAKE2b-512 摘要签名），与官方 CLI 默认一致；验签同时接受旧的 `Ed`，因此已发布的旧清单不会失效。
 
 ### 2. 启动容器
 

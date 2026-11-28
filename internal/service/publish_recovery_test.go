@@ -291,3 +291,47 @@ func TestZeroMatchedGroupsRefusesToPublish(t *testing.T) {
 		t.Fatalf("manifest should exist after a successful cycle: %v", statErr)
 	}
 }
+
+// NCP asks the provider to retire torrents that the published manifest no longer references.
+// Pruning must remove exactly those and leave the live one in place.
+func TestStaleTorrentsArePruned(t *testing.T) {
+	srv := newTinyUpstream(t)
+	tmpDir := t.TempDir()
+	outDir := filepath.Join(tmpDir, "output", "local")
+
+	cfg := tinyConfig(t, tmpDir, srv.URL+"/mc/game/version_manifest_v2.json", []config.BucketConfig{
+		{Name: "local", Type: "local", Enabled: true, LocalDir: outDir, PublicBaseURL: "https://cdn.example.com"},
+	})
+	svc, err := NewProviderService(cfg)
+	if err != nil {
+		t.Fatalf("new provider service: %v", err)
+	}
+	svc.SetAllowPrivateEgress(true)
+
+	if _, _, err := svc.SyncOnce(context.Background(), false); err != nil {
+		t.Fatalf("first cycle: %v", err)
+	}
+
+	torrentDir := filepath.Join(outDir, "v010", "minecraft", "torrents")
+	live, err := filepath.Glob(filepath.Join(torrentDir, "*.torrent"))
+	if err != nil || len(live) == 0 {
+		t.Fatalf("expected at least one published torrent, got %v (err=%v)", live, err)
+	}
+	stale := filepath.Join(torrentDir, strings.Repeat("0", 64)+".torrent")
+	if err := os.WriteFile(stale, []byte("d4:infoe"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, err := svc.SyncOnce(context.Background(), true); err != nil {
+		t.Fatalf("forced cycle: %v", err)
+	}
+
+	if _, statErr := os.Stat(stale); !os.IsNotExist(statErr) {
+		t.Fatalf("stale torrent %s should have been pruned (stat err = %v)", stale, statErr)
+	}
+	for _, keep := range live {
+		if _, statErr := os.Stat(keep); statErr != nil {
+			t.Fatalf("live torrent %s must survive pruning: %v", keep, statErr)
+		}
+	}
+}

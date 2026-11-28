@@ -358,6 +358,10 @@ func (c *Config) Validate() error {
 			return err
 		}
 	}
+	c.Packer.Trackers = trimNonEmpty(c.Packer.Trackers)
+	if len(c.Packer.Trackers) == 0 {
+		return errors.New("packer.trackers must list at least one announce URL: NCP requires every delivery.magnetic to carry at least one &tr=, and a torrent built without announce is unusable for a client that has no peers yet")
+	}
 	for i, t := range c.Packer.Trackers {
 		if err := validateHTTPURL(fmt.Sprintf("packer.trackers[%d]", i), t); err != nil {
 			return err
@@ -395,6 +399,13 @@ func (c *Config) Validate() error {
 		b.PublicBaseURL = strings.TrimRight(strings.TrimSpace(b.PublicBaseURL), "/")
 		b.Prefix = strings.Trim(strings.TrimSpace(b.Prefix), "/")
 		b.LocalDir = strings.TrimSpace(b.LocalDir)
+		b.Trackers = trimNonEmpty(b.Trackers)
+		if len(b.Trackers) > 0 && !sameStrings(b.Trackers, c.Packer.Trackers) {
+			// The .torrent is built once, from packer.trackers, and its announce list is part of the
+			// published bytes. A bucket that advertises a different magnet list would contradict the
+			// torrent it serves, so per-bucket trackers are no longer a supported knob.
+			return fmt.Errorf("bucket %q sets its own trackers, which is not supported: the .torrent is built once from packer.trackers, so a different magnet list would contradict its announce list", b.Name)
+		}
 
 		if b.Name == "" {
 			return fmt.Errorf("buckets[%d] has an empty name", i)
@@ -467,6 +478,19 @@ func trimNonEmpty(in []string) []string {
 		}
 	}
 	return out
+}
+
+// sameStrings reports whether two string slices hold the same values in the same order.
+func sameStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func validateHTTPURL(field, raw string) error {

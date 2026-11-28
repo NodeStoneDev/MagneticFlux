@@ -18,6 +18,11 @@ type TargetStorage interface {
 	Exists(ctx context.Context, relPath string) (bool, error)
 	// GetObject returns nil, nil when the object does not exist.
 	GetObject(ctx context.Context, relPath string) ([]byte, error)
+	// DeleteObject removes one object. A missing object is not an error.
+	DeleteObject(ctx context.Context, relPath string) error
+	// ListObjects returns every object whose path starts with relPrefix, as paths relative to the
+	// bucket root (without the configured key prefix).
+	ListObjects(ctx context.Context, relPrefix string) ([]string, error)
 }
 
 // BucketPublisher pairs a BucketConfig with its initialized TargetStorage.
@@ -102,6 +107,7 @@ func publishBucket(
 	bucketOpts := protocol.BucketDeliveryOptions{
 		BucketName:    bp.Config.Name,
 		PublicBaseURL: bp.Config.PublicBaseURL,
+		ObjectPrefix:  bp.Config.Prefix,
 		Trackers:      trackers,
 		InlineTorrent: bp.Config.InlineTorrent,
 	}

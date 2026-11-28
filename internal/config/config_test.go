@@ -276,3 +276,47 @@ func TestValidateDefaultsConcurrencyToTheSameValueAsDefaultConfig(t *testing.T) 
 		t.Fatalf("concurrency default = %d, want %d", cfg.Mojang.Concurrency, DefaultConfig().Mojang.Concurrency)
 	}
 }
+
+// A magnet link without &tr= is a dead end for a client that has no peers yet, and the
+// specification requires at least one. Empty trackers must therefore not reach the packer.
+func TestValidateRejectsEmptyTrackers(t *testing.T) {
+	path := writeConfig(t, strings.Replace(validConfigJSON,
+		`"mojang": {`,
+		`"packer": {"trackers": []},
+  "mojang": {`, 1))
+	_, err := Load(path)
+	if err == nil {
+		t.Fatal("expected an error for an empty tracker list")
+	}
+	if !strings.Contains(err.Error(), "packer.trackers") {
+		t.Fatalf("error should name packer.trackers, got: %v", err)
+	}
+}
+
+// The .torrent is built once from packer.trackers. A bucket that advertises a different magnet
+// list would contradict the announce list inside the very torrent it serves.
+func TestValidateRejectsPerBucketTrackers(t *testing.T) {
+	path := writeConfig(t, strings.Replace(validConfigJSON,
+		`"local_dir": "./out"}`,
+		`"local_dir": "./out", "trackers": ["https://other.example.com/announce"]}`, 1))
+	_, err := Load(path)
+	if err == nil {
+		t.Fatal("expected an error for bucket-specific trackers")
+	}
+	if !strings.Contains(err.Error(), "not supported") {
+		t.Fatalf("error should explain that per-bucket trackers are unsupported, got: %v", err)
+	}
+}
+
+// The same list spelled out on a bucket is harmless and must stay accepted, so an existing config
+// that duplicated packer.trackers keeps loading.
+func TestValidateAcceptsDuplicateOfGlobalTrackersOnBucket(t *testing.T) {
+	global := DefaultConfig().Packer.Trackers[0]
+	body := strings.Replace(validConfigJSON, `"mojang": {`, `"packer": {"trackers": ["`+global+`"]},
+  "mojang": {`, 1)
+	body = strings.Replace(body, `"local_dir": "./out"}`,
+		`"local_dir": "./out", "trackers": ["`+global+`"]}`, 1)
+	if _, err := Load(writeConfig(t, body)); err != nil {
+		t.Fatalf("a bucket repeating packer.trackers must be accepted, got: %v", err)
+	}
+}

@@ -41,6 +41,7 @@ type BuildContext struct {
 type BucketDeliveryOptions struct {
 	BucketName    string
 	PublicBaseURL string   // e.g. "https://cdn-hk.example.com"
+	ObjectPrefix  string   // key prefix inside the bucket, mirrored in delivery.url
 	Trackers      []string // Tracker announce URLs for magnet links
 	InlineTorrent bool     // Whether to also include base64 torrent payload in delivery.integrated
 }

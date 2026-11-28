@@ -3,8 +3,10 @@ package publisher
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"time"
 )
 
@@ -66,4 +68,42 @@ func (l *LocalStorage) PutObject(_ context.Context, relPath string, data []byte,
 		return fmt.Errorf("rename %s -> %s: %w", tmpPath, fullPath, err)
 	}
 	return nil
+}
+
+// DeleteObject removes one object. A missing object is not an error, so pruning is idempotent.
+func (l *LocalStorage) DeleteObject(_ context.Context, relPath string) error {
+	fullPath := filepath.Join(l.rootDir, filepath.FromSlash(relPath))
+	if err := os.Remove(fullPath); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove %s: %w", fullPath, err)
+	}
+	return nil
+}
+
+// ListObjects returns every regular file under relPrefix as a slash separated path relative to the
+// storage root, so callers can compare it against the set of objects they intend to keep.
+func (l *LocalStorage) ListObjects(_ context.Context, relPrefix string) ([]string, error) {
+	root := filepath.Join(l.rootDir, filepath.FromSlash(relPrefix))
+	var out []string
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if os.IsNotExist(err) {
+				return fs.SkipAll
+			}
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel, relErr := filepath.Rel(l.rootDir, p)
+		if relErr != nil {
+			return relErr
+		}
+		out = append(out, filepath.ToSlash(rel))
+		return nil
+	})
+	if err != nil && !os.IsNotExist(err) {
+		return nil, fmt.Errorf("list %s: %w", root, err)
+	}
+	sort.Strings(out)
+	return out, nil
 }

@@ -4,8 +4,54 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"strings"
 	"time"
 )
+
+// maxPathDepth bounds the bencode nesting depth a file tree can produce. Encoding is recursive
+// (see writeBencode), so a pathologically deep path is a stack overflow, not a bad torrent.
+const maxPathDepth = 64
+
+// isFileNode reports whether a file tree node is a BEP-52 file node, i.e. it carries the empty
+// string key pointing at {"length": ...}. Such a node must never also hold child keys.
+func isFileNode(node map[string]any) bool {
+	_, ok := node[""]
+	return ok
+}
+
+// validatePathSegment rejects segments that would either corrupt the tree or escape the cache
+// directory. norm.NormalizeURL already enforces this for downloaded files, but BuildTorrent is a
+// public entry point and must not depend on its caller having done so.
+func validatePathSegment(seg string) error {
+	switch {
+	case seg == "":
+		return fmt.Errorf("empty path segment")
+	case seg == "." || seg == "..":
+		return fmt.Errorf("path segment %q is a dot segment", seg)
+	case strings.ContainsAny(seg, "/\\\x00"):
+		return fmt.Errorf("path segment %q contains a path separator or NUL byte", seg)
+	case len(seg) > 255:
+		return fmt.Errorf("path segment of %d bytes exceeds the 255 byte limit", len(seg))
+	}
+	return nil
+}
+
+// validatePieceLayers enforces the BEP-52 shape of a piece layers value: one 32 byte hash per
+// piece, where the piece count is ceil(length / pieceLength). A mismatch is not cosmetic —
+// libtorrent and anacrolix both reject the torrent, so a truncated layer list would be published
+// and then refused by every client.
+func validatePieceLayers(segments []string, length int64, pieceLength int, layers []byte) error {
+	if pieceLength <= 0 {
+		return fmt.Errorf("invalid piece length %d", pieceLength)
+	}
+	pieces := (length + int64(pieceLength) - 1) / int64(pieceLength)
+	want := int(pieces) * 32
+	if len(layers) != want {
+		return fmt.Errorf("file %v: piece layers is %d bytes, want %d (%d pieces of %d bytes at piece length %d)",
+			segments, len(layers), want, pieces, length, pieceLength)
+	}
+	return nil
+}
 
 // FileEntry represents a single file to be placed into a BitTorrent v2 torrent's `info["file tree"]`.
 type FileEntry struct {
@@ -40,6 +86,9 @@ func BuildTorrent(opts TorrentOptions) (*BuiltTorrent, error) {
 	if opts.Name == "" {
 		return nil, fmt.Errorf("torrent name cannot be empty")
 	}
+	if strings.ContainsAny(opts.Name, "/\\\x00") {
+		return nil, fmt.Errorf("torrent name %q must not contain a path separator or NUL byte", opts.Name)
+	}
 	if opts.PieceLength < BlockSize || (opts.PieceLength&(opts.PieceLength-1)) != 0 {
 		return nil, fmt.Errorf("invalid piece length %d", opts.PieceLength)
 	}
@@ -63,27 +112,50 @@ func BuildTorrent(opts TorrentOptions) (*BuiltTorrent, error) {
 		if len(f.Segments) < 2 {
 			return nil, fmt.Errorf("file segments must include at least host and filename: %v", f.Segments)
 		}
+		if len(f.Segments) > maxPathDepth {
+			return nil, fmt.Errorf("file %v nests %d levels deep, the limit is %d", f.Segments, len(f.Segments), maxPathDepth)
+		}
+		if f.Merkle.Length < 0 {
+			return nil, fmt.Errorf("file %v has negative length %d", f.Segments, f.Merkle.Length)
+		}
+		for _, seg := range f.Segments {
+			if err := validatePathSegment(seg); err != nil {
+				return nil, fmt.Errorf("file %v: %w", f.Segments, err)
+			}
+		}
+
 		cur := fileTree
 		for i := 0; i < len(f.Segments)-1; i++ {
 			seg := f.Segments[i]
-			if seg == "" {
-				return nil, fmt.Errorf("empty path segment in %v", f.Segments)
-			}
 			next, exists := cur[seg]
 			if !exists {
 				child := make(map[string]any)
 				cur[seg] = child
 				cur = child
-			} else {
-				childMap, ok := next.(map[string]any)
-				if !ok {
-					return nil, fmt.Errorf("path conflict at segment %q in %v", seg, f.Segments)
-				}
-				cur = childMap
+				continue
 			}
+			childMap, ok := next.(map[string]any)
+			if !ok || isFileNode(childMap) {
+				// Either the existing node is a plain leaf dictionary or a file node that we would
+				// extend into a directory, which produces a node that is both a file and a
+				// directory. libtorrent rejects that outright ("directory has file properties"),
+				// so refuse to build it.
+				return nil, fmt.Errorf("path conflict: %q is already a file, cannot also be a directory for %v", strings.Join(f.Segments[:i+1], "/"), f.Segments)
+			}
+			cur = childMap
 		}
 
 		fileName := f.Segments[len(f.Segments)-1]
+		if existing, ok := cur[fileName]; ok {
+			if existingMap, isMap := existing.(map[string]any); isMap && !isFileNode(existingMap) {
+				// A directory already occupies this name. Overwriting it would silently drop every
+				// file below it: the torrent stays structurally valid, the infohash is computed over
+				// the truncated tree, and clients simply never see those files.
+				return nil, fmt.Errorf("path conflict: %q is already a directory, cannot also be a file (%v)", strings.Join(f.Segments, "/"), f.Segments)
+			}
+			return nil, fmt.Errorf("duplicate file path %q", strings.Join(f.Segments, "/"))
+		}
+
 		leafMeta := map[string]any{
 			"length": f.Merkle.Length,
 		}
@@ -93,11 +165,16 @@ func BuildTorrent(opts TorrentOptions) (*BuiltTorrent, error) {
 			}
 			leafMeta["pieces root"] = f.Merkle.PiecesRoot
 			if f.Merkle.Length > int64(opts.PieceLength) {
-				if len(f.Merkle.PieceLayers) == 0 {
-					return nil, fmt.Errorf("file %v length %d > pieceLength %d but piece layers is empty", f.Segments, f.Merkle.Length, opts.PieceLength)
+				if err := validatePieceLayers(f.Segments, f.Merkle.Length, opts.PieceLength, f.Merkle.PieceLayers); err != nil {
+					return nil, err
 				}
 				pieceLayers[string(f.Merkle.PiecesRoot)] = f.Merkle.PieceLayers
+			} else if len(f.Merkle.PieceLayers) > 0 {
+				return nil, fmt.Errorf("file %v has length %d <= piece length %d but %d bytes of piece layers: BEP-52 omits piece layers for single-piece files",
+					f.Segments, f.Merkle.Length, opts.PieceLength, len(f.Merkle.PieceLayers))
 			}
+		} else if len(f.Merkle.PiecesRoot) != 0 || len(f.Merkle.PieceLayers) != 0 {
+			return nil, fmt.Errorf("file %v has zero length but carries pieces root / piece layers", f.Segments)
 		}
 
 		// BEP-52 file node is a dictionary containing the empty string key "" -> {"length": ..., "pieces root": ...}

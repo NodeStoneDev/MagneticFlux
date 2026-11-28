@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/NodeStoneDev/magneticflux/internal/config"
@@ -372,7 +374,47 @@ func (s *ProviderService) SyncOnce(ctx context.Context, forcePublish bool) (bool
 	log.Printf("[Publisher] Successfully published revision %d to %d bucket(s) (Minisign Public Key: %s)",
 		newRev, len(s.buckets), s.keyPair.PublicKeyString())
 
+	// NCP asks the server to retire torrents that no longer appear in the published manifest. This
+	// is best effort and deliberately after MarkPublished: a bucket that refuses to delete an old
+	// object must not turn a successful publish into a failed one.
+	s.pruneStaleTorrents(buildCtx)
+
 	return true, newRev, nil
+}
+
+// pruneStaleTorrents deletes `.torrent` objects under each protocol's torrent directory that are not
+// referenced by the manifest just published. It only ever touches that one directory prefix.
+func (s *ProviderService) pruneStaleTorrents(buildCtx *protocol.BuildContext) {
+	live := make(map[string]bool, len(buildCtx.MajorTorrents))
+	for _, vb := range s.builders {
+		for _, mt := range buildCtx.MajorTorrents {
+			live[vb.TorrentRelativePath(buildCtx.Namespace, mt.InfoHashV2)] = true
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	for _, bp := range s.buckets {
+		for _, vb := range s.builders {
+			dir := path.Dir(vb.TorrentRelativePath(buildCtx.Namespace, "x")) + "/"
+			objects, err := bp.Storage.ListObjects(ctx, dir)
+			if err != nil {
+				log.Printf("[Prune] WARNING: bucket %q (%s) list %s: %v", bp.Config.Name, vb.VersionDir(), dir, err)
+				continue
+			}
+			for _, obj := range objects {
+				if !strings.HasSuffix(obj, ".torrent") || live[obj] {
+					continue
+				}
+				if err := bp.Storage.DeleteObject(ctx, obj); err != nil {
+					log.Printf("[Prune] WARNING: bucket %q (%s) delete %s: %v", bp.Config.Name, vb.VersionDir(), obj, err)
+					continue
+				}
+				log.Printf("[Prune] bucket %q (%s) removed retired torrent %s", bp.Config.Name, vb.VersionDir(), obj)
+			}
+		}
+	}
 }
 
 // packerConfigDigest captures every setting that shapes the torrent bytes. trackers, ns-schemes,
