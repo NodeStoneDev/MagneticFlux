@@ -7,6 +7,10 @@ LDFLAGS := -s -w -X main.version=$(VERSION)
 GOFLAGS :=
 BIN     := magneticflux
 
+# Toolchain used for `make docker`. It must be >= the go directive in go.mod: the stdlib it
+# compiles against ends up inside the image, advisories included.
+GO_VERSION ?= 1.27
+
 .PHONY: all build test race cover vet fmt lint tidy vuln docker keys clean verify
 
 all: build
@@ -45,7 +49,7 @@ vuln:
 	govulncheck ./...
 
 docker:
-	docker build --build-arg VERSION=$(VERSION) -t magneticflux:$(VERSION) .
+	docker build --build-arg GO_VERSION=$(GO_VERSION) --build-arg VERSION=$(VERSION) -t magneticflux:$(VERSION) .
 
 # The same artifact the release workflow publishes: a git archive of the tagged tree, source only.
 srcdist:

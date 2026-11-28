@@ -26,12 +26,16 @@ RUN CGO_ENABLED=0 GOOS=linux go build \
 # Stage 2: minimal runtime image with CA certificates.
 FROM alpine:3.20
 
-RUN apk --no-cache add ca-certificates tzdata && \
-    addgroup -S magneticflux && adduser -S -G magneticflux magneticflux
+# su-exec lets the entrypoint start as root only long enough to align the data directory's
+# ownership, then re-exec the provider as the unprivileged user.
+RUN apk --no-cache add ca-certificates tzdata su-exec && \
+    addgroup -g 101 -S magneticflux && adduser -u 100 -S -G magneticflux magneticflux
 
 WORKDIR /app
 COPY --from=builder /out/magneticflux /usr/local/bin/magneticflux
+COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 COPY configs/config.example.json /app/configs/config.json
+RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh
 
 RUN mkdir -p /app/data/cache /app/data/keys /app/data/output/local-http && \
     chown -R magneticflux:magneticflux /app
@@ -41,9 +45,11 @@ RUN mkdir -p /app/data/cache /app/data/keys /app/data/output/local-http && \
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD wget -q -O /dev/null http://127.0.0.1:8080/healthz || exit 1
 
-USER magneticflux
 EXPOSE 8080
 VOLUME ["/app/data", "/app/configs"]
 
-ENTRYPOINT ["/usr/local/bin/magneticflux"]
+# No `USER` line: the entrypoint starts as root, aligns the data directory to MF_UID/MF_GID
+# (default 100/101), and execs the provider via su-exec. Passing --user explicitly skips that
+# path entirely and runs the provider as the given user, which is what hardened deployments want.
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 CMD ["-config", "/app/configs/config.json"]

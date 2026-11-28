@@ -84,8 +84,10 @@ docker compose up -d --build
 `Dockerfile` 用两个 build arg 标识镜像：
 
 ```bash
-# 语言版本必须与 go.mod 的 go 指令一致（当前 1.22），否则本地与镜像会用不同语言版本编译
-docker build --build-arg GO_VERSION=1.22 \
+# GO_VERSION 是构建用的工具链，必须 >= go.mod 的 go 指令（语言下限，当前 1.22）；
+# 默认取当前稳定版（见 Dockerfile）。标准库会被静态链进二进制，用旧小版本构建等于
+# 把那个小版本的 net/http、crypto/x509 公告一起发布出去。
+docker build --build-arg GO_VERSION=1.27 \
              --build-arg VERSION="$(git describe --tags --always --dirty)" \
              -t magneticflux:local .
 ```
@@ -97,6 +99,46 @@ docker build --build-arg GO_VERSION=1.22 \
   * 清单地址：`http://<your-host>:8080/v010/minecraft/latest.json`
   * 签名地址：`http://<your-host>:8080/v010/minecraft/latest.json.minisig`
   * 种子目录：`http://<your-host>:8080/v010/minecraft/torrents/<torrenthash>.torrent`
+
+### 3. 目录权限（bind mount 必读）
+
+容器里的进程不是 root：镜像内固定 `uid 100 / gid 101`。而 `./data:/app/data` 这样的 bind mount 会让容器看到**宿主目录的属主**，于是在宿主机上 `data/` 属于 `ubuntu`(1000) 时，容器写不进去——表现就是启动即退出：
+
+```
+Failed to create HTTP serve dir data/output/local-http: mkdir data/output: permission denied
+```
+
+这条错误只在很深的地方出现，且不说「挂载」「属主」半个字，所以做了两层处理：
+
+1. **entrypoint 自动对齐**（默认生效）。镜像入口脚本以 root 起、只做一件事：把 `/app/data` 的属主改成 `MF_UID:MF_GID`，然后用 `su-exec` 降权到该 uid 执行 `magneticflux`。业务进程始终是非 root。默认 `MF_UID=100 / MF_GID=101`，想让数据文件在宿主机上属于你自己，改成宿主 uid 即可：
+
+   ```bash
+   MF_UID=$(id -u) MF_GID=$(id -g) docker compose up -d
+   # 或写进同目录的 .env（git 已忽略）
+   ```
+
+   已经是 root 属主的命名卷不需要任何操作——Docker 会用镜像里的属主初始化它，脚本里那次 `chown -R` 直接跳过（大缓存目录不会每次启动都重排属主）。
+
+2. **启动前自检**（`internal/preflight`）。进程在创建任何子目录之前，先对每个必须可写的目录各做一次真实写入探针（不是查权限位——只读 bind mount 的权限位看起来是可写的）：`storage.cache_dir`、`storage.state_file` 所在目录、`minisign.private_key_path` 所在目录、`server.http_serve_dir`，以及每个启用的 `local` 桶的 `local_dir`。任何一个失败，会把**全部失败的目录一次列完**，并给出可直接执行的修复命令：
+
+   ```
+   [Main] insufficient filesystem permissions:
+   the provider cannot write to 4 required directories (running as uid 100, gid 101):
+     - asset cache ./data/cache: mkdir ./data: permission denied
+     - state file directory ./data: ...
+   hint: these paths usually live on a volume whose owner is not the process user.
+         Either give the host directory to this user:
+           sudo chown -R 100:101 <host path>
+         ... or let the entrypoint do it at startup (the default in docker-compose.yml):
+           MF_UID=100 MF_GID=101 docker compose up -d
+         A named volume avoids the question entirely: Docker seeds it with the image's ownership.
+   ```
+
+   `./data` 一处挂载同时承载缓存、状态、密钥和本地投递目录，所以一次报四条是正常的——这正是要让运维一次看完的原因。
+
+`./configs` 在 compose 里是 **`:ro` 只读挂载**：配置只读不写，做成只读能把「误写配置目录」变成挂载层的显式错误，也避免 entrypoint 去改宿主机上的配置文件。注意源文件不存在时 Docker 会建一个**空目录**顶替，程序会以 `Config file ... is not readable` 退出，而不是静默用默认配置。
+
+自定义 `user:`（Kubernetes `securityContext`、`docker run --user`）会跳过 entrypoint 的对齐逻辑——那是刻意的：既然你指定了身份，就不该再替你做 chown。此时请自行保证 `/app/data` 对该 uid 可写，否则会命中上面那条自检错误。
 
 ---
 

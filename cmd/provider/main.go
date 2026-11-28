@@ -9,11 +9,13 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/NodeStoneDev/magneticflux/internal/config"
+	"github.com/NodeStoneDev/magneticflux/internal/preflight"
 	"github.com/NodeStoneDev/magneticflux/internal/service"
 	"github.com/NodeStoneDev/magneticflux/internal/signer"
 	"github.com/NodeStoneDev/magneticflux/internal/state"
@@ -106,6 +108,13 @@ func main() {
 		}
 		fmt.Printf("state:       matches the pinned key\n")
 		return
+	}
+
+	// Prove every directory the provider must write into is writable before anything tries to
+	// create a subdirectory of its own: a bind mount whose owner differs from the container
+	// user otherwise fails as "mkdir data/output: permission denied" from an unrelated place.
+	if err := preflight.Verify(requiredWritablePaths(cfg)); err != nil {
+		log.Fatalf("[Main] insufficient filesystem permissions:\n%v", err)
 	}
 
 	svc, err := service.NewProviderService(cfg)
@@ -206,6 +215,31 @@ func main() {
 			}
 		}
 	}
+}
+
+// requiredWritablePaths lists every directory the provider creates or writes during a run.
+// Reporting them together means one restart surfaces all of the broken mounts, instead of one
+// per directory: a single bind mount of ./data covers the cache, the state file, the signing
+// key and the local delivery folder at once.
+func requiredWritablePaths(cfg *config.Config) []preflight.Check {
+	checks := []preflight.Check{
+		{Purpose: "asset cache", Path: cfg.Storage.CacheDir},
+		{Purpose: "state file directory", Path: filepath.Dir(cfg.Storage.StateFile)},
+		{Purpose: "signing key directory", Path: filepath.Dir(cfg.Minisign.PrivateKeyPath)},
+	}
+	if strings.TrimSpace(cfg.Server.HTTPListen) != "" && strings.TrimSpace(cfg.Server.HTTPServeDir) != "" {
+		checks = append(checks, preflight.Check{Purpose: "HTTP delivery directory", Path: cfg.Server.HTTPServeDir})
+	}
+	for _, b := range cfg.Buckets {
+		if !b.Enabled || b.Type != "local" {
+			continue
+		}
+		checks = append(checks, preflight.Check{
+			Purpose: fmt.Sprintf("local bucket %q output", b.Name),
+			Path:    b.LocalDir,
+		})
+	}
+	return checks
 }
 
 func withCORSAndMIME(next http.Handler) http.Handler {
