@@ -114,3 +114,22 @@ func TestNormalizeURL_CapsDepth(t *testing.T) {
 		t.Fatalf("expected an error for a URL deeper than %d segments", maxSegments)
 	}
 }
+
+// TestNormalizeURLRejectsUnparseableAuthority covers a bug the fuzzer found: url.Parse accepts
+// "http://::/0" and reports the host ":", which used to be folded into segments[0] and emitted as
+// "http://[:]/0" -- a URL that neither we nor a client can parse again.
+func TestNormalizeURLRejectsUnparseableAuthority(t *testing.T) {
+	for _, raw := range []string{
+		"http://::/0",
+		"https://:/x",
+		"https://exa mple.com/x",
+		"https://example..com/x",
+		"https://-example.com/x",
+		"https://example.com:99999/x",
+		"https://example.com:notaport/x",
+	} {
+		if normalized, segments, err := NormalizeURL(raw); err == nil {
+			t.Fatalf("NormalizeURL(%q) = (%q, %q), want error", raw, normalized, segments)
+		}
+	}
+}

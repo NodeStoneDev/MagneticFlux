@@ -3,7 +3,9 @@ package norm
 import (
 	"encoding/base64"
 	"fmt"
+	"net"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -55,7 +57,15 @@ func NormalizeURL(rawURL string) (normalizedURL string, segments []string, err e
 	if err := validateSegment(host); err != nil {
 		return "", nil, fmt.Errorf("url %q: invalid host: %w", rawURL, err)
 	}
+	// url.Parse is lenient about authorities: "http://::/0" is accepted and yields the nonsense
+	// host ":". Validate the host and the port before they are folded into segments[0], otherwise
+	// the normalizer can emit a URL that it (and every client) then fails to parse again.
 	port := u.Port()
+	if port != "" {
+		if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+			return "", nil, fmt.Errorf("url %q: invalid port %q", rawURL, port)
+		}
+	}
 	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
 		port = ""
 	}
@@ -63,7 +73,12 @@ func NormalizeURL(rawURL string) (normalizedURL string, segments []string, err e
 	// address with a port would produce an unparseable "host:port" such as "::1:8080".
 	authority := host
 	if strings.Contains(host, ":") {
+		if net.ParseIP(host) == nil {
+			return "", nil, fmt.Errorf("url %q: %q is not a valid IP address", rawURL, host)
+		}
 		authority = "[" + host + "]"
+	} else if err := validateHostName(host); err != nil {
+		return "", nil, fmt.Errorf("url %q: %w", rawURL, err)
 	}
 	if port != "" {
 		authority += ":" + port
@@ -141,6 +156,37 @@ func validateSegment(seg string) error {
 	}
 	if len(seg) > 255 {
 		return fmt.Errorf("path segment is longer than 255 bytes")
+	}
+	return nil
+}
+
+// validateHostName rejects authorities that would not survive the trip back through url.Parse, and
+// keeps segments[0] to something a filesystem can represent on every platform.
+func validateHostName(host string) error {
+	if host == "" || len(host) > 253 {
+		return fmt.Errorf("invalid host %q", host)
+	}
+	for _, label := range strings.Split(host, ".") {
+		if label == "" {
+			return fmt.Errorf("host %q has an empty label", host)
+		}
+		if len(label) > 63 {
+			return fmt.Errorf("host %q has a label longer than 63 bytes", host)
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return fmt.Errorf("host %q has a label that starts or ends with '-'", host)
+		}
+		for i := 0; i < len(label); i++ {
+			ch := label[i]
+			switch {
+			case ch >= 'a' && ch <= 'z', ch >= '0' && ch <= '9', ch == '-', ch == '_':
+			case ch >= 0x80:
+				// Internationalized labels arrive here already punycoded by url.Parse; raw
+				// non-ASCII is tolerated rather than rejected so IDN origins keep working.
+			default:
+				return fmt.Errorf("host %q contains an invalid character %q", host, ch)
+			}
+		}
 	}
 	return nil
 }
