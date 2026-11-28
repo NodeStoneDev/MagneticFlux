@@ -55,8 +55,11 @@ A Compass Provider —— 基于 [NodeStone Compass Protocol (NCP)](https://gith
 
 ```bash
 cp configs/config.example.json configs/config.json
+cp .env.example .env          # 填 R2_/S3_ 凭据与 MF_UID/MF_GID；.env 已在 .gitignore 里
 # 按需修改 configs/config.json 中的 whitelist、piece_length 以及 buckets 的 public_base_url
 ```
+
+`.env` 不会被提交（`.gitignore` 里已有该行），仓库只提供 `.env.example`。`docker compose` 会自动读取同目录的 `.env`；直接 `docker run` 时用 `-e` 或 `--env-file` 传同样的变量。buckets 的 `access_key_env`/`secret_key_env` 指的是**环境变量名**，不是密钥本身——配置文件里不会出现明文凭据。
 
 > 配置文件缺失时服务会直接退出，不再回落到内置默认配置——默认配置对应全量 Mojang 目录（约 900 个版本、上百 GiB），静默回落在容器里表现为「启动成功但疯狂下载」。
 
@@ -69,11 +72,26 @@ cp configs/config.example.json configs/config.json
 * `namespace` 只允许 `[a-z0-9._-]`，且不能含 `..`（它会成为每个桶下的目录名）。
 * `piece_length` 必须是 2 的幂、不小于 16384、不大于 16777216。
 * `ns_mirrors` 是**合并**语义：写 `{}` 不会清空内置镜像列表，要清空请显式写 `null`（`trackers: []` 则会真正清空，但见下一条）。
-* `packer.trackers` 必须至少有一个 tracker：magnet 链接必须带 `&tr=`，而没有任何 announce 的种子对「还没有 peer」的客户端毫无用处。桶级 `trackers` 不再支持——种子只构建一次，桶里若声明另一份 tracker 列表，就会和它自己分发的种子里的 announce 互相矛盾。
+* `packer.trackers` 必须至少有一个 tracker：magnet 链接必须带 `&tr=`，而没有任何 announce 的种子对「还没有 peer」的客户端毫无用处。支持 `http://`、`https://` 和 `udp://`；`udp://` 必须写显式端口（`udp://tracker.opentrackr.org:1337/announce`），没有默认端口可猜。桶级 `trackers` 不再支持——种子只构建一次，桶里若声明另一份 tracker 列表，就会和它自己分发的种子里的 announce 互相矛盾。
 * 桶的 `prefix` 会自动出现在 `delivery.url` 里（`https://cdn.example.com/<prefix>/v010/...`），与对象真正写入的键保持一致；`delivery.url` 指向 404 时客户端会静默回退直连 HTTPS，所以这条一旦不一致，P2P 分发看起来是开着的却从未生效。
 * 清单签名使用 Minisign 的**预哈希**算法（`ED`，对 BLAKE2b-512 摘要签名），与官方 CLI 默认一致；验签同时接受旧的 `Ed`，因此已发布的旧清单不会失效。
 * `mojang.assets_base_url` 默认 `https://resources.download.minecraft.net`，只有自建镜像或本地联调才需要改它。
 * 内置 HTTP 服务只用于本地验证；生产请把 `http_listen` 改到 `127.0.0.1:8080` 或用反代挡在前面——它没有任何鉴权。
+* `mojang.max_attempts`（默认 `5`，`1..20`）与 `mojang.stall_timeout`（默认 `60s`，`5s..10m`）见下一节；`mojang.request_timeout`（默认 `60s`）现在只作用于**文档类**请求（版本清单、单个版本的 JSON），不再限制大文件下载的总时长。
+
+### 下载重试与超时
+
+`0.1.1` 及更早版本的下载器有一个会在大文件上必然触发的缺陷：`http.Client` 设了 60 秒**总额**超时，而它覆盖整个 body 读取。`client.jar` 动辄 30 MB 以上，于是每次都在第 60 秒被砍掉，重试三次后整轮失败——日志表现为 `failed after 3 attempts: context deadline exceeded`，看起来像网络问题，实际上是超时模型错了。
+
+现在的模型把「慢」和「死」分开处理：
+
+* **不设总额**。慢但仍在传输的连接可以一直下完，只要它持续有进展。
+* **停滞看门狗**。`stall_timeout` 内一个字节都没收到就判定连接已死：取消本次尝试、换一个连接重试，而不是继续等。
+* **重试有预算**。`max_attempts` 控制尝试次数，退避带抖动（约 0.5s 起、每次翻倍、封顶 30s），避免所有 worker 同时重连同一个 CDN 节点。
+* **永久性错误不重试**。`400/401/403/404/405/410/451` 直接失败并标记 `not retrying`——一个已经不存在的对象重试五次只是浪费 5 倍时间，还会在日志里把自己伪装成网络抖动。
+* **`request_timeout` 只用于文档**。清单和版本 JSON 有明确的「总时长」语义，大文件没有。
+
+判据是「有没有进展」，不是「花了多久」：这正是 30 MB 的 jar 与 3 KB 的清单需要的不同规则。
 
 ### 2. 启动容器
 
@@ -94,13 +112,55 @@ docker build --build-arg GO_VERSION=1.27 \
 
 镜像自带的 `HEALTHCHECK` 会请求 `/healthz`：发布未完成或上一次发布失败时容器直接进入 `unhealthy`，避免「容器是绿的但 CDN 上还是旧清单」。要可复现构建，请把基础镜像按 digest 固定（`golang:1.22-alpine@sha256:...`）。
 
-* 初次启动时，若 `./data/keys/minisign.key` 不存在且 `auto_generate: true`，服务端会自动生成一对 Minisign 密钥并将公钥保存在 `./data/keys/minisign.key.pub`（同时在容器启动日志中打印 `RW...` 公钥字符串，供客户端配置 `provider.minisign_keys`）。
+* 密钥的生成与存放见下面的「私钥放在数据卷之外」：私钥不在数据卷里，且以只读方式挂进来。
 * 本地输出文件夹默认挂载在 `./data/output/local-http`，内置 HTTP 服务默认监听 `:8080`：
   * 清单地址：`http://<your-host>:8080/v010/minecraft/latest.json`
   * 签名地址：`http://<your-host>:8080/v010/minecraft/latest.json.minisig`
   * 种子目录：`http://<your-host>:8080/v010/minecraft/torrents/<torrenthash>.torrent`
 
-### 3. 目录权限（bind mount 必读）
+### 3. 私钥放在数据卷之外
+
+示例配置把私钥放在 `/app/keys/minisign.key`，`docker-compose.yml` 用 `./keys:/app/keys:ro` 把它**只读**挂进来，并设 `"auto_generate": false`。三条理由：
+
+1. **密钥不是数据**。`./data` 里是缓存和状态，删掉只是重下重算；私钥删掉就是换了一个身份，而客户端认的是公钥。把两者放在同一个卷里，等于让「清缓存」和「换签名身份」变成同一个操作。
+2. **只读**。provider 只需要读私钥，写权限只会扩大攻击面：拿到 shell 的人如果能改写私钥，就能签出任何清单。
+3. **缺钥时大声失败**。`auto_generate: true` 在卷丢失后会静默生成一把新钥，服务看起来完全正常，但所有客户端都会拒收——这种故障没有任何告警信号。设为 `false` 后，缺钥等于启动失败。
+
+首次生成，两种等价做法，任选其一：
+
+```bash
+# A. 用本地编译好的二进制（最可控，普通用户即可完成）
+go build -o magneticflux ./cmd/provider
+./magneticflux -keygen ./keys/minisign.key
+
+# B. 用容器跑一次。注意要临时把 ./keys 从只读改成可写，否则 -keygen 会失败
+mkdir -p keys
+docker compose run --rm -v ./keys:/app/keys magneticflux -keygen /app/keys/minisign.key
+```
+
+B 方案生成的文件属主是容器内的 uid（默认 `100`）。宿主机上不需要读它；若确实要读（例如备份），用 `sudo` 或 `sudo chown -R "$(id -u):$(id -g)" keys`。
+
+把 `keys/minisign.key.pub` 里那一行 `RW...` 发给客户端配置 `provider.minisign_keys`。之后任何时候都可以核对身份是否被换过：
+
+```bash
+docker compose run --rm magneticflux -keycheck
+```
+
+**从旧部署迁移**（密钥原本在 `./data/keys/`）：
+
+```bash
+mkdir -p keys
+mv data/keys/minisign.key data/keys/minisign.key.pub keys/
+sudo chown -R 100:101 keys
+# 然后把 config.json 的 minisign 改成：
+#   "private_key_path": "/app/keys/minisign.key",
+#   "auto_generate": false
+docker compose up -d
+```
+
+现有 `state.json` 里固定了公钥，所以换路径不影响身份；`-keycheck` 会告诉你 `state: matches the pinned key`。如果它报 `signing key changed`，说明你将用一把与已发布清单不同的密钥签名——先停下，把原来的私钥找回来。
+
+### 4. 目录权限（bind mount 必读）
 
 容器里的进程不是 root：镜像内固定 `uid 100 / gid 101`。而 `./data:/app/data` 这样的 bind mount 会让容器看到**宿主目录的属主**，于是在宿主机上 `data/` 属于 `ubuntu`(1000) 时，容器写不进去——表现就是启动即退出：
 
@@ -159,7 +219,7 @@ make verify
 go build -o magneticflux ./cmd/provider
 
 # 手动生成一对新的 Minisign 密钥
-./magneticflux -keygen ./data/keys/minisign.key
+./magneticflux -keygen ./keys/minisign.key
 # 目标路径已存在时会被拒绝；确实要覆盖旧密钥再加 -keygen-force（旧私钥会被销毁，
 # 客户端在拿到新公钥之前会拒收所有新签名）
 

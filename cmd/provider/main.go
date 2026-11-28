@@ -225,7 +225,16 @@ func requiredWritablePaths(cfg *config.Config) []preflight.Check {
 	checks := []preflight.Check{
 		{Purpose: "asset cache", Path: cfg.Storage.CacheDir},
 		{Purpose: "state file directory", Path: filepath.Dir(cfg.Storage.StateFile)},
-		{Purpose: "signing key directory", Path: filepath.Dir(cfg.Minisign.PrivateKeyPath)},
+	}
+	// A signing key that already exists only needs to be readable, and a production deployment
+	// mounts it read-only so a compromised provider cannot rewrite its own identity. Probing that
+	// directory for writability would refuse to start for exactly the setup we recommend, so the
+	// probe is only added when auto_generate means the provider may have to create the key.
+	if cfg.Minisign.AutoGenerate {
+		checks = append(checks, preflight.Check{
+			Purpose: "signing key directory",
+			Path:    filepath.Dir(cfg.Minisign.PrivateKeyPath),
+		})
 	}
 	if strings.TrimSpace(cfg.Server.HTTPListen) != "" && strings.TrimSpace(cfg.Server.HTTPServeDir) != "" {
 		checks = append(checks, preflight.Check{Purpose: "HTTP delivery directory", Path: cfg.Server.HTTPServeDir})

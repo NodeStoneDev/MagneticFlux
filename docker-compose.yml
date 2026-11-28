@@ -24,6 +24,12 @@ services:
       # accidental write into an error at the mount instead of a mystery chown on the host.
       - ./configs:/app/configs:ro
       - ./data:/app/data
+      # The signing key lives OUTSIDE the data volume and is mounted read-only: losing the cache
+      # or state must not lose the identity clients trust, and a read-only mount means a
+      # compromised provider cannot rewrite the key it signs with. Generate it once with
+      #   docker compose run --rm -v ./keys:/app/keys magneticflux -keygen /app/keys/minisign.key
+      # after creating ./keys on the host (see README, "私钥放在数据卷之外").
+      - ./keys:/app/keys:ro
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
       interval: 30s

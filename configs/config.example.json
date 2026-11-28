@@ -20,6 +20,8 @@
     "assets_base_url": "https://resources.download.minecraft.net",
     "concurrency": 16,
     "request_timeout": "60s",
+    "max_attempts": 5,
+    "stall_timeout": "60s",
     "max_files_per_version": 0,
     "whitelist": {
       "allow_types": [
@@ -59,8 +61,8 @@
     "webseed_urls": []
   },
   "minisign": {
-    "private_key_path": "./data/keys/minisign.key",
-    "auto_generate": true
+    "private_key_path": "/app/keys/minisign.key",
+    "auto_generate": false
   },
   "buckets": [
     {

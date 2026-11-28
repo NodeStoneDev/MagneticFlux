@@ -66,10 +66,20 @@ func NewProviderService(cfg *config.Config) (*ProviderService, error) {
 	if base := strings.TrimSpace(cfg.Mojang.AssetsBaseURL); base != "" {
 		engine.SetAssetsBaseURL(base)
 	}
+	if d, dErr := cfg.Mojang.ParsedStallTimeout(); dErr == nil {
+		engine.SetRetryPolicy(cfg.Mojang.MaxAttempts, d)
+	}
 
+	keyExisted := fileExists(cfg.Minisign.PrivateKeyPath)
 	kp, err := signer.LoadPrivateKey(cfg.Minisign.PrivateKeyPath, cfg.Minisign.AutoGenerate)
 	if err != nil {
 		return nil, err
+	}
+	if cfg.Minisign.AutoGenerate && !keyExisted {
+		log.Printf("[Minisign] WARNING: no signing key at %s, so a new one was generated (%s). "+
+			"Everything signed with it will be rejected by clients that trust the previous key. "+
+			"Keep the key outside the data volume, mount it read-only, and set minisign.auto_generate=false.",
+			cfg.Minisign.PrivateKeyPath, kp.Fingerprint())
 	}
 
 	var builders []protocol.VersionBuilder
@@ -498,4 +508,12 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 		return err
 	}
 	return nil
+}
+
+// fileExists reports whether path names an existing file. It is only used to tell "the operator
+// gave us a key" from "we just invented an identity", so anything that cannot be stat'ed counts as
+// absent and lets LoadPrivateKey produce the real error.
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
 }

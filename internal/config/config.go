@@ -87,8 +87,31 @@ type MojangConfig struct {
 	AssetsBaseURL  string          `json:"assets_base_url"` // Host serving asset objects; override to mirror or to point tests at a local server
 	Concurrency    int             `json:"concurrency"`
 	RequestTimeout string          `json:"request_timeout"`
+	MaxAttempts    int             `json:"max_attempts"`          // Tries per artifact before it is declared failed (default 5, 1..20)
+	StallTimeout   string          `json:"stall_timeout"`         // Abort a transfer only if no bytes arrive for this long (default 60s)
 	MaxFilesPerVer int             `json:"max_files_per_version"` // Optional cap for testing (0 = unlimited, downloads all libraries + assets)
 	Whitelist      WhitelistConfig `json:"whitelist"`
+}
+
+// DefaultMaxAttempts and DefaultStallTimeout mirror the engine defaults; Validate rejects values
+// outside the ranges below so a deployment cannot retry forever or hang on a dead socket.
+const (
+	DefaultMaxAttempts  = 5
+	MaxAttemptsLimit    = 20
+	DefaultStallTimeout = "60s"
+	MinStallTimeout     = 5 * time.Second
+	MaxStallTimeout     = 10 * time.Minute
+)
+
+// ParsedStallTimeout returns how long a transfer may go without receiving bytes before it is
+// abandoned. Unlike request_timeout this is a liveness check, not a total budget: a large artifact
+// on a slow link keeps making progress and therefore keeps running.
+func (m MojangConfig) ParsedStallTimeout() (time.Duration, error) {
+	d, err := time.ParseDuration(m.StallTimeout)
+	if err != nil {
+		return 0, fmt.Errorf("mojang.stall_timeout %q is not a duration (e.g. \"60s\"): %w", m.StallTimeout, err)
+	}
+	return d, nil
 }
 
 // ParsedRequestTimeout returns the per-request timeout. Validate rejects unparseable values.
@@ -187,6 +210,8 @@ func DefaultConfig() *Config {
 			AssetsBaseURL:  DefaultAssetsBaseURL,
 			Concurrency:    DefaultConcurrency,
 			RequestTimeout: "60s",
+			MaxAttempts:    DefaultMaxAttempts,
+			StallTimeout:   DefaultStallTimeout,
 			MaxFilesPerVer: 0,
 			Whitelist: WhitelistConfig{
 				AllowTypes:          []string{"release"},
@@ -327,6 +352,22 @@ func (c *Config) Validate() error {
 	if d, _ := c.Mojang.ParsedRequestTimeout(); d < MinRequestTimeout || d > MaxRequestTimeout {
 		return fmt.Errorf("mojang.request_timeout must be between %s and %s (got %s)", MinRequestTimeout, MaxRequestTimeout, d)
 	}
+	if c.Mojang.MaxAttempts == 0 {
+		c.Mojang.MaxAttempts = DefaultMaxAttempts
+	}
+	if c.Mojang.MaxAttempts < 1 || c.Mojang.MaxAttempts > MaxAttemptsLimit {
+		return fmt.Errorf("mojang.max_attempts must be between 1 and %d (got %d): more retries hide a permanently broken upstream, fewer give up on a flaky one", MaxAttemptsLimit, c.Mojang.MaxAttempts)
+	}
+	if strings.TrimSpace(c.Mojang.StallTimeout) == "" {
+		c.Mojang.StallTimeout = DefaultStallTimeout
+	}
+	stall, err := c.Mojang.ParsedStallTimeout()
+	if err != nil {
+		return err
+	}
+	if stall < MinStallTimeout || stall > MaxStallTimeout {
+		return fmt.Errorf("mojang.stall_timeout must be between %s and %s (got %s)", MinStallTimeout, MaxStallTimeout, stall)
+	}
 	if c.Mojang.MaxFilesPerVer < 0 {
 		return fmt.Errorf("mojang.max_files_per_version must not be negative (got %d): a negative cap disables the limit entirely", c.Mojang.MaxFilesPerVer)
 	}
@@ -377,7 +418,7 @@ func (c *Config) Validate() error {
 		return errors.New("packer.trackers must list at least one announce URL: NCP requires every delivery.magnetic to carry at least one &tr=, and a torrent built without announce is unusable for a client that has no peers yet")
 	}
 	for i, t := range c.Packer.Trackers {
-		if err := validateHTTPURL(fmt.Sprintf("packer.trackers[%d]", i), t); err != nil {
+		if err := validateTrackerURL(fmt.Sprintf("packer.trackers[%d]", i), t); err != nil {
 			return err
 		}
 	}
@@ -522,6 +563,29 @@ func validateHTTPURL(field, raw string) error {
 }
 
 // validateNSScheme checks the "https://" style values that go into the torrent's ns-schemes list.
+// validateTrackerURL accepts the announce schemes BitTorrent actually uses. UDP trackers are the
+// common case in the wild, so restricting this to http(s) rejected every real-world announce list.
+func validateTrackerURL(field, raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return fmt.Errorf("%s %q is not a URL: %w", field, raw, err)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https", "udp":
+	case "":
+		return fmt.Errorf("%s %q has no scheme (expected http://, https:// or udp://)", field, raw)
+	default:
+		return fmt.Errorf("%s %q uses unsupported scheme %q (expected http://, https:// or udp://)", field, raw, u.Scheme)
+	}
+	if u.Hostname() == "" {
+		return fmt.Errorf("%s %q has no host", field, raw)
+	}
+	if strings.EqualFold(u.Scheme, "udp") && u.Port() == "" {
+		return fmt.Errorf("%s %q must carry an explicit port for a udp tracker (e.g. udp://tracker.example.com:6969/announce)", field, raw)
+	}
+	return nil
+}
+
 func validateNSScheme(raw string) error {
 	s := strings.TrimSpace(raw)
 	if !strings.HasSuffix(s, "://") {

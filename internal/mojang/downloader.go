@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand"
 	"net"
 	"net/http"
 	"os"
@@ -94,12 +95,28 @@ type AssetIndexJSON struct {
 	} `json:"objects"`
 }
 
+// Retry and liveness defaults. They match mojang.DefaultMaxAttempts in package config; the service
+// passes the configured values through SetRetryPolicy.
+const (
+	DefaultMaxAttempts  = 5
+	DefaultStallTimeout = 60 * time.Second
+	DefaultBackoffBase  = 500 * time.Millisecond
+	maxBackoff          = 30 * time.Second
+)
+
 type Engine struct {
 	client         *http.Client
 	cacheFilesDir  string
 	concurrency    int
 	maxFilesPerVer int
 	assetsBaseURL  string // Default "https://resources.download.minecraft.net"
+	// documentTimeout bounds a whole request for the small JSON documents (manifest, version,
+	// asset index). Artifact transfers are NOT bounded by it: a 60s total cap failed every attempt
+	// to fetch a 30 MB client.jar, so those are bounded by progress instead (stallTimeout).
+	documentTimeout time.Duration
+	stallTimeout    time.Duration
+	maxAttempts     int
+	backoffBase     time.Duration
 	// allowPrivateEgress disables the public-address check. It exists only so that tests can
 	// reach loopback httptest servers; production code must never enable it.
 	allowPrivateEgress atomic.Bool
@@ -113,22 +130,38 @@ func NewEngine(cacheDir string, concurrency int, timeout time.Duration, maxFiles
 		timeout = 60 * time.Second
 	}
 	e := &Engine{
-		cacheFilesDir:  filepath.Join(cacheDir, "files"),
-		concurrency:    concurrency,
-		maxFilesPerVer: maxFilesPerVer,
-		assetsBaseURL:  "https://resources.download.minecraft.net",
+		cacheFilesDir:   filepath.Join(cacheDir, "files"),
+		concurrency:     concurrency,
+		maxFilesPerVer:  maxFilesPerVer,
+		assetsBaseURL:   "https://resources.download.minecraft.net",
+		documentTimeout: timeout,
+		stallTimeout:    DefaultStallTimeout,
+		maxAttempts:     DefaultMaxAttempts,
+		backoffBase:     DefaultBackoffBase,
 	}
 	e.client = &http.Client{
-		Timeout:       timeout,
-		Transport:     e.newTransport(),
+		// No Timeout: a single total budget cannot distinguish "slow link" from "dead socket".
+		// FetchRaw applies documentTimeout with a context, downloadOnce watches for progress.
+		Transport:     e.newTransport(timeout),
 		CheckRedirect: e.checkRedirect,
 	}
 	return e
 }
 
+// SetRetryPolicy overrides the retry count and the stall window. Values that do not make sense are
+// ignored so callers can pass configuration through without re-validating it here.
+func (e *Engine) SetRetryPolicy(maxAttempts int, stallTimeout time.Duration) {
+	if maxAttempts > 0 {
+		e.maxAttempts = maxAttempts
+	}
+	if stallTimeout > 0 {
+		e.stallTimeout = stallTimeout
+	}
+}
+
 // newTransport builds an HTTP transport that refuses to connect to non-public addresses and
 // keeps a useful idle-connection pool.
-func (e *Engine) newTransport() *http.Transport {
+func (e *Engine) newTransport(headerTimeout time.Duration) *http.Transport {
 	dialer := &net.Dialer{
 		Timeout:   30 * time.Second,
 		KeepAlive: 30 * time.Second,
@@ -155,6 +188,7 @@ func (e *Engine) newTransport() *http.Transport {
 	return &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
 		DialContext:           dialer.DialContext,
+		ResponseHeaderTimeout: headerTimeout,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          100,
 		MaxIdleConnsPerHost:   16,
@@ -192,6 +226,11 @@ func (e *Engine) SetAssetsBaseURL(baseURL string) {
 
 // FetchRaw downloads a URL in memory (used for version_manifest_v2.json).
 func (e *Engine) FetchRaw(ctx context.Context, rawURL string) ([]byte, error) {
+	if e.documentTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, e.documentTimeout)
+		defer cancel()
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, err
@@ -306,24 +345,102 @@ func (e *Engine) EnsureDownloaded(ctx context.Context, item *DownloadItem) error
 		return fmt.Errorf("mkdir for %s: %w", item.LocalPath, err)
 	}
 
-	var lastErr error
-	for attempt := 1; attempt <= 3; attempt++ {
-		if err := e.downloadOnce(ctx, item); err != nil {
-			lastErr = err
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(time.Duration(attempt) * 300 * time.Millisecond):
-			}
-			continue
-		}
-		return nil
+	attempts := e.maxAttempts
+	if attempts <= 0 {
+		attempts = DefaultMaxAttempts
 	}
-	return fmt.Errorf("download %s failed after 3 attempts: %w", item.NormalizedURL, lastErr)
+	var lastErr error
+	backoff := e.backoffBase
+	if backoff <= 0 {
+		backoff = DefaultBackoffBase
+	}
+	for attempt := 1; attempt <= attempts; attempt++ {
+		err := e.downloadOnce(ctx, item)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if isPermanentDownloadError(err) {
+			return fmt.Errorf("download %s failed, not retrying: %w", item.NormalizedURL, err)
+		}
+		if attempt == attempts {
+			break
+		}
+		// Jitter keeps a batch of concurrent workers from retrying in lockstep.
+		half := backoff / 2
+		//nolint:gosec // jitter only spreads retries across workers; nothing here is a security decision.
+		wait := half + time.Duration(rand.Int63n(int64(half)+1))
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(wait):
+		}
+		if backoff < maxBackoff {
+			backoff *= 2
+		}
+	}
+	return fmt.Errorf("download %s failed after %d attempts: %w", item.NormalizedURL, attempts, lastErr)
+}
+
+// permanentError marks a failure that retrying cannot fix, such as a 404 for an object that no
+// longer exists on the CDN.
+type permanentError struct{ err error }
+
+func (p *permanentError) Error() string { return p.err.Error() }
+func (p *permanentError) Unwrap() error { return p.err }
+
+func isPermanentDownloadError(err error) bool {
+	var p *permanentError
+	return errors.As(err, &p)
+}
+
+// permanentHTTPStatus reports whether an HTTP status will still be there on the next attempt.
+func permanentHTTPStatus(code int) bool {
+	switch code {
+	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden,
+		http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusGone, 451:
+		return true
+	}
+	return false
+}
+
+// errTransferStalled is returned when the peer stops sending bytes for longer than stallTimeout.
+var errTransferStalled = errors.New("transfer stalled")
+
+// progressReader feeds the stall timer: every successful read proves the connection is alive.
+type progressReader struct {
+	r     io.Reader
+	touch func()
+}
+
+func (p *progressReader) Read(b []byte) (int, error) {
+	n, err := p.r.Read(b)
+	if n > 0 && p.touch != nil {
+		p.touch()
+	}
+	return n, err
 }
 
 func (e *Engine) downloadOnce(ctx context.Context, item *DownloadItem) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, item.NormalizedURL, nil)
+	stall := e.stallTimeout
+	if stall <= 0 {
+		stall = DefaultStallTimeout
+	}
+	// The attempt is cancelled when the peer goes quiet, so a blocked Read cannot hang forever;
+	// there is deliberately no total deadline, so a slow but progressing transfer can finish.
+	attemptCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var stalled atomic.Bool
+	watchdog := time.AfterFunc(stall, func() {
+		stalled.Store(true)
+		cancel()
+	})
+	defer watchdog.Stop()
+
+	req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, item.NormalizedURL, nil)
 	if err != nil {
 		return err
 	}
@@ -331,12 +448,19 @@ func (e *Engine) downloadOnce(ctx context.Context, item *DownloadItem) error {
 
 	resp, err := e.client.Do(req)
 	if err != nil {
+		if stalled.Load() {
+			return fmt.Errorf("%w: %s sent nothing for %s", errTransferStalled, item.NormalizedURL, stall)
+		}
 		return err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("HTTP %d from %s", resp.StatusCode, item.NormalizedURL)
+		err := fmt.Errorf("HTTP %d from %s", resp.StatusCode, item.NormalizedURL)
+		if permanentHTTPStatus(resp.StatusCode) {
+			return &permanentError{err}
+		}
+		return err
 	}
 
 	tmpPath := fmt.Sprintf("%s.tmp.%d", item.LocalPath, time.Now().UnixNano())
@@ -353,10 +477,14 @@ func (e *Engine) downloadOnce(ctx context.Context, item *DownloadItem) error {
 	if item.ExpectedSize > 0 {
 		limit = item.ExpectedSize
 	}
-	written, copyErr := io.Copy(w, io.LimitReader(resp.Body, limit+1))
+	body := &progressReader{r: resp.Body, touch: func() { watchdog.Reset(stall) }}
+	written, copyErr := io.Copy(w, io.LimitReader(body, limit+1))
 	closeErr := f.Close()
 	if copyErr != nil {
 		_ = os.Remove(tmpPath)
+		if stalled.Load() {
+			return fmt.Errorf("%w: %s sent nothing for %s after %d bytes", errTransferStalled, item.NormalizedURL, stall, written)
+		}
 		return copyErr
 	}
 	if closeErr != nil {

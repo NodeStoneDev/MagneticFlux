@@ -320,3 +320,70 @@ func TestValidateAcceptsDuplicateOfGlobalTrackersOnBucket(t *testing.T) {
 		t.Fatalf("a bucket repeating packer.trackers must be accepted, got: %v", err)
 	}
 }
+
+// UDP trackers are the common case in the wild. Restricting packer.trackers to http(s) rejected
+// every real-world announce list, which is exactly the bug this pins down.
+func TestValidateAcceptsUDPTrackers(t *testing.T) {
+	path := writeConfig(t, strings.Replace(validConfigJSON,
+		`"mojang": {`,
+		`"packer": {"trackers": ["udp://tracker.opentrackr.org:1337/announce", "https://tracker.example.com/announce"]},
+  "mojang": {`, 1))
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("udp:// tracker was rejected: %v", err)
+	}
+	if len(cfg.Packer.Trackers) != 2 {
+		t.Fatalf("trackers = %v, want both entries kept", cfg.Packer.Trackers)
+	}
+}
+
+func TestValidateRejectsUnsupportedTrackerScheme(t *testing.T) {
+	for _, tracker := range []string{
+		"ws://tracker.example.com/announce",
+		"tracker.example.com/announce",
+		"udp://tracker.example.com/announce", // udp needs an explicit port
+	} {
+		t.Run(tracker, func(t *testing.T) {
+			path := writeConfig(t, strings.Replace(validConfigJSON,
+				`"mojang": {`,
+				`"packer": {"trackers": ["`+tracker+`"]},
+  "mojang": {`, 1))
+			if _, err := Load(path); err == nil {
+				t.Fatalf("tracker %q was accepted", tracker)
+			}
+		})
+	}
+}
+
+func TestValidateRejectsOutOfRangeRetrySettings(t *testing.T) {
+	for _, tc := range []struct{ name, field, want string }{
+		{"too many attempts", `"mojang": {"max_attempts": 21,`, "max_attempts"},
+		{"negative attempts", `"mojang": {"max_attempts": -1,`, "max_attempts"},
+		{"stall too small", `"mojang": {"stall_timeout": "1s",`, "stall_timeout"},
+		{"stall unparseable", `"mojang": {"stall_timeout": "a minute",`, "stall_timeout"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeConfig(t, strings.Replace(validConfigJSON, `"mojang": {`, tc.field, 1))
+			_, err := Load(path)
+			if err == nil {
+				t.Fatalf("%s was accepted", tc.name)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error %q does not name %s", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestValidateDefaultsRetrySettings(t *testing.T) {
+	cfg, err := Load(writeConfig(t, validConfigJSON))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Mojang.MaxAttempts != DefaultMaxAttempts {
+		t.Fatalf("max_attempts = %d, want %d", cfg.Mojang.MaxAttempts, DefaultMaxAttempts)
+	}
+	if cfg.Mojang.StallTimeout != DefaultStallTimeout {
+		t.Fatalf("stall_timeout = %q, want %q", cfg.Mojang.StallTimeout, DefaultStallTimeout)
+	}
+}
