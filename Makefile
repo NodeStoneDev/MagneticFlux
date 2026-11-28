@@ -47,6 +47,12 @@ vuln:
 docker:
 	docker build --build-arg VERSION=$(VERSION) -t magneticflux:$(VERSION) .
 
+# The same artifact the release workflow publishes: a git archive of the tagged tree, source only.
+srcdist:
+	mkdir -p dist
+	git archive --format=tar.gz --prefix=magneticflux-$(VERSION)/ -o dist/magneticflux-$(VERSION)-src.tar.gz HEAD
+	cd dist && sha256sum magneticflux-$(VERSION)-src.tar.gz > SHA256SUMS
+
 # Generates a signing keypair into ./data/keys. Refuses to overwrite an existing key.
 keys:
 	./$(BIN) -keygen ./data/keys/minisign.key

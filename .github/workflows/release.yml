@@ -1,5 +1,8 @@
 name: release
 
+# MagneticFlux is a server: it ships source, not prebuilt binaries. Building binaries for every
+# platform here would mean the project is also on the hook for the stdlib versions baked into them,
+# for signing them, and for whatever runs them. Operators build from source or from the Dockerfile.
 on:
   push:
     tags:
@@ -9,7 +12,7 @@ permissions:
   contents: write
 
 jobs:
-  goreleaser:
+  source:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -17,17 +20,30 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-go@v5
         with:
-          # The released binary links the stdlib, so it must be built with a current release rather
-          # than the language floor declared in go.mod — building on go1.22 would ship go1.22's
-          # net/http and crypto/x509 advisories inside every artifact.
           go-version: stable
           check-latest: true
-      - name: Test before releasing
+      - name: Test the tagged tree before publishing
         run: go test -count=1 ./...
-      - uses: goreleaser/goreleaser-action@v6
-        with:
-          # v2 only: the config in .goreleaser.yaml uses the v2 schema.
-          version: "~> v2"
-          args: release --clean
+      - name: Build the source archive
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          name="magneticflux-${tag#v}-src"
+          mkdir -p dist
+          git archive --format=tar.gz --prefix="${name}/" -o "dist/${name}.tar.gz" "$tag"
+          ( cd dist && sha256sum "${name}.tar.gz" > SHA256SUMS )
+          cat dist/SHA256SUMS
+      - name: Publish the release
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/* --clobber
+          else
+            gh release create "$tag" dist/* \
+              --title "MagneticFlux ${tag}" \
+              --generate-notes \
+              --verify-tag
+          fi
