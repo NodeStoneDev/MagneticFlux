@@ -36,7 +36,7 @@
     }
   },
   "packer": {
-    "piece_length": 16384,
+    "piece_length": 262144,
     "created_by": "NodeStone Packer v2",
     "ns_schemes": [
       "https://"
