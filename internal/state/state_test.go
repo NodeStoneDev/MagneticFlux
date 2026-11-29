@@ -193,3 +193,46 @@ func TestSaveLeavesNoStagingFile(t *testing.T) {
 		t.Errorf("revision after reload = %d, want 2", got)
 	}
 }
+
+// TestGetOrComputeFileMerkleRecomputesOnPieceLengthChange is the regression guard for a stale-cache
+// bug: a file hashed at one piece length was returned verbatim when a different piece length was
+// requested, because the mismatch only skipped re-validation instead of invalidating the entry.
+// BuildTorrent then rejected the wrong-sized piece layers ("piece layers is N bytes, want M"),
+// so changing packer.piece_length could not repack any major group that had already been packed.
+func TestGetOrComputeFileMerkleRecomputesOnPieceLengthChange(t *testing.T) {
+	dir := t.TempDir()
+	blob := make([]byte, 910232) // spans multiple 256 KiB pieces, like a real library jar
+	for i := range blob {
+		blob[i] = byte(i * 7)
+	}
+	fp := filepath.Join(dir, "blob.bin")
+	if err := os.WriteFile(fp, blob, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := LoadStore(filepath.Join(dir, "state.json"))
+	if err != nil {
+		t.Fatalf("LoadStore: %v", err)
+	}
+
+	small, err := s.GetOrComputeFileMerkle("host/blob.bin", fp, 16384)
+	if err != nil {
+		t.Fatalf("compute 16384: %v", err)
+	}
+	wantSmall := ((len(blob) + 16384 - 1) / 16384) * 32
+	if len(small.PieceLayers) != wantSmall {
+		t.Fatalf("16384 piece layers = %d bytes, want %d", len(small.PieceLayers), wantSmall)
+	}
+
+	big, err := s.GetOrComputeFileMerkle("host/blob.bin", fp, 262144)
+	if err != nil {
+		t.Fatalf("compute 262144: %v", err)
+	}
+	wantBig := ((len(blob) + 262144 - 1) / 262144) * 32
+	if len(big.PieceLayers) != wantBig {
+		t.Fatalf("after piece_length change piece layers = %d bytes, want %d (stale cache returned)", len(big.PieceLayers), wantBig)
+	}
+	if len(big.PieceLayers) == len(small.PieceLayers) {
+		t.Fatalf("piece layers identical across piece lengths (%d bytes): cache was not invalidated", len(big.PieceLayers))
+	}
+}

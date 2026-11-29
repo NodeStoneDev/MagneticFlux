@@ -466,6 +466,12 @@ func (s *Store) GetOrComputeFileMerkle(relKey, fullPath string, pieceLength int)
 		} else if digest, err := sampleDigest(fullPath, st.Size()); err != nil || digest != cached.SampleDigest {
 			ok = false
 		}
+	} else {
+		// A cached entry exists but does not match this request — most importantly a piece_length
+		// change. It must be treated as a miss: falling through with ok==true would return Merkle
+		// hashes computed at the old piece length, which BuildTorrent then rejects ("piece layers
+		// is N bytes, want M") or, worse, silently pack at the wrong granularity.
+		ok = false
 	}
 	if ok {
 		return &packer.FileMerkleResult{
