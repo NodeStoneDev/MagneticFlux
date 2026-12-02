@@ -14,13 +14,18 @@ A Compass Provider —— 基于 [NodeStone Compass Protocol (NCP)](https://gith
    * 支持通过配置项 `packer.piece_length` 自定义分块大小（2 的幂次且 `>= 16384`，如 `16384`、`65536`、`262144`）。
    * 严格按字节序生成 Bencode，自动在 `info` 字典内注入 `ns-schemes` 与 `ns-mirrors`（如 BMCLAPI 镜像源 WebSeed 映射），顶层生成 `piece layers`。
 4. **多 NCP 协议版本模块化架构 (`internal/protocol`)**：
-   * 通过 `VersionBuilder` 接口抽象不同协议版本，目前内置 `/v010`（`nscl/v0.10`），可在配置 `protocols.enabled` 中启用。
+   * 通过 `VersionBuilder` 接口抽象不同协议版本，内置 `/v011`（`nscl/v0.11`，默认启用）与 `/v010`（`nscl/v0.10`，兼容保留），可在配置 `protocols.enabled` 中启用。
+   * **v0.11 的核心变化**：`nsci` 从内联对象变为 `"sha256:<64hex>"` 指针，入口索引文档（`{"raw_kv":{...}}`）作为独立对象外置，**以自身内容的 SHA-256 作为文件名**写入 `assets/nsci/<sha256>.json`，并在 `assets.direct_file` 中以同一 SHA-256 为 Key 登记其 `delivery.url`。清单体积因此稳定在几 KB 级别，不再随版本数量线性膨胀。
+   * 独立单文件同样外置：`version_manifest_v2.json` 不再 base64 内嵌进 `latest.json`，而是以整文件 SHA-256 命名写入 `assets/files/<sha256>`，`assets.direct_file` 条目通过 `delivery.url` 指向它。（规范允许 `integrated` 与 `url` 两种投递方式；这里选 `url`，因为内嵌会让每次 revision 都重传同一份正文，而对象名即内容哈希，天然可缓存。）
+   * 上述两类外置对象都是**内容寻址**的：内容不变则文件名不变，发布时若桶内已存在就直接跳过上传。
+   * **只有 `latest.json` 与 `latest.json.minisig` 是「按协议版本 × 命名空间」的**（`v011/<namespace>/latest.json`）。`.torrent`、`nsci` 索引文档与独立单文件全部**跨命名空间、跨协议版本共享**，统一放在桶根的 `assets/` 下：`assets/torrents/<infohash>.torrent`、`assets/nsci/<sha256>.json`、`assets/files/<sha256>`。名字本来就是内容哈希，两个命名空间或两个协议版本指向同一个 InfoHash/SHA-256 时指向的是同一份字节，因此重复发布同一个种子不会在桶里留下第二份。新增命名空间或启用第二个协议版本都不会让存储翻倍。
+   * v0.11 同时新增 `assets.direct_file` 容器（整文件 SHA-256 → 投递信息，不支持 magnetic；同一 Hash 不得同时出现在 `assets.torrents` 与 `assets.direct_file`），并移除了 `delivery.integrated` 的 `type` 字段——容器本身决定载荷类型。
 5. **多存储桶（Multi-Bucket）差异化 NSCL 生成、Minisign 签名与分发 (`internal/publisher`)**：
    * 支持 `local`（本地输出文件夹 HTTP Delivery，配套内置可选 HTTP 静态服务器或对接外部 Nginx/Caddy）与 `s3`（AWS Signature V4，兼容 Cloudflare R2、AWS S3、阿里云 OSS、腾讯云 COS、MinIO）。
    * **每个桶拥有独立的 `public_base_url`**：服务端为每个桶分别渲染包含该桶专属 `delivery.url` 的 `latest.json`，并分别执行 Ed25519 Minisign 签名生成对应的 `latest.json.minisig`。
-   * 严格遵循「先输出/上传 `.torrent` 种子文件，后写入 `latest.json`，最后写入 `latest.json.minisig`」的发布顺序（签名上传失败会重试三次并回读确认可读）。
+   * 严格遵循「先输出/上传 `.torrent` 与内容寻址 side object（`assets/nsci/<sha256>.json`），后写入 `latest.json`，最后写入 `latest.json.minisig`」的发布顺序（签名上传失败会重试三次并回读确认可读）。`.torrent` 是桶级共享的，无论启用几个协议版本都只上传一次；side object 因文件名即内容哈希，桶内已存在则跳过上传，因此两个协议版本算出同一份索引时写的是同一个对象。
    * **已知且被接受的取舍**：`latest.json` 与 `latest.json.minisig` 是两次独立的写入，不是原子操作，因此在写入这对文件之间存在毫秒级窗口，客户端可能读到「新清单 + 旧签名」而被验签拒绝。这个窗口无法用对象存储的两次 PUT 消除；客户端有冷却重试，重试即可恢复，故本项目明确接受该现状，不做内容寻址或多版本指针。若要彻底消除，需要在 CDN 层做原子切换（例如 `latest-<revision>.json` + 单对象指针），属于部署侧决定。
-   * 发布成功后会清理桶内该协议目录下**清单已不再引用**的旧 `.torrent`（NCP 要求服务端退役旧种子）；清理是尽力而为，失败只记 WARNING，不会把已成功的发布判为失败。
+   * 发布成功后会清理桶内 `assets/torrents/` 下**清单已不再引用**的旧 `.torrent`（NCP 要求服务端退役旧种子）；清理是尽力而为，失败只记 WARNING，不会把已成功的发布判为失败。**内容寻址的外置对象（`assets/nsci/`、`assets/files/`）不参与清理**：它们的名字就是内容哈希，旧对象不可能是「错的对象」，而删掉一个仍被某份旧 `latest.json` 引用的哈希，会让缓存了那个 revision 的客户端取不到索引——代价是几百 KB 存储，换来每一版都可回溯。清理只看当前这份清单的引用，因此退役某个命名空间或协议版本时，它独占的种子会在下一次发布被回收，共享的种子会被保留。
   * 发布是「未完成即重试」语义：每轮开始前先把 `publish_pending` 落盘，只有全部桶都上传成功才清除；因此某个桶失败后，后续轮次会持续重试，而不是永远停在旧清单上。
   * 启动时会回读各桶已经在线上的 `latest.json`：若其 `revision` 大于本地 `state.json` 记录（例如状态文件丢失或从旧备份恢复），会自动采用线上更大的 revision 并安排下一次发布，避免发布比客户端已缓存版本更小的 revision 而被整份拒收；若线上清单属于其它 `namespace`，则直接报错退出。
 
@@ -37,8 +42,11 @@ A Compass Provider —— 基于 [NodeStone Compass Protocol (NCP)](https://gith
 │   ├── mojang/                     # Mojang 轮询、白名单过滤、依赖解析与并发缓存下载引擎
 │   ├── norm/                       # RFC 3986 URL 规范化与 NSFID (url:<Base64> / sha256:<Hex>) 编码
 │   ├── packer/                     # BitTorrent v2 (BEP-52) Merkle 树、Bencode 与种子构建器
-│   ├── protocol/                   # 多协议版本模块化接口 (/v010 ...)
-│   │   ├── v010/                   # NCP v0.10.0 实现
+│   ├── protocol/                   # 多协议版本模块化接口 (/v011, /v010 ...)
+│   │   ├── protocol.go             # VersionBuilder 接口、BuildContext、SideObject
+│   │   ├── objects.go              # v010/v011 共享的对象路径、URL 与磁力链接构造
+│   │   ├── v011/                   # NCP v0.11.0 实现（nsci 外置 + assets.direct_file）
+│   │   ├── v010/                   # NCP v0.10.0 实现（内联 raw_kv，兼容保留）
 │   ├── publisher/                  # 多存储桶差异化发布驱动 (Local Directory + S3 V4)
 │   ├── service/                    # 轮询-下载-打包-签名-多桶分发全链路编排服务
 │   ├── signer/                     # 纯 Go Minisign 密钥生成、签名与验签实现
@@ -73,7 +81,8 @@ cp .env.example .env          # 填 R2_/S3_ 凭据与 MF_UID/MF_GID；.env 已�
 * `piece_length` 必须是 2 的幂、不小于 16384、不大于 16777216。
 * `ns_mirrors` 是**合并**语义：写 `{}` 不会清空内置镜像列表，要清空请显式写 `null`（`trackers: []` 则会真正清空，但见下一条）。
 * `packer.trackers` 必须至少有一个 tracker：magnet 链接必须带 `&tr=`，而没有任何 announce 的种子对「还没有 peer」的客户端毫无用处。支持 `http://`、`https://` 和 `udp://`；`udp://` 必须写显式端口（`udp://tracker.opentrackr.org:1337/announce`），没有默认端口可猜。桶级 `trackers` 不再支持——种子只构建一次，桶里若声明另一份 tracker 列表，就会和它自己分发的种子里的 announce 互相矛盾。
-* 桶的 `prefix` 会自动出现在 `delivery.url` 里（`https://cdn.example.com/<prefix>/v010/...`），与对象真正写入的键保持一致；`delivery.url` 指向 404 时客户端会静默回退直连 HTTPS，所以这条一旦不一致，P2P 分发看起来是开着的却从未生效。
+* 桶的 `prefix` 会自动出现在 `delivery.url` 里（清单是 `https://cdn.example.com/<prefix>/v011/<namespace>/latest.json`，共享对象是 `https://cdn.example.com/<prefix>/assets/torrents/...`），与对象真正写入的键保持一致；`delivery.url` 指向 404 时客户端会静默回退直连 HTTPS，所以这条一旦不一致，P2P 分发看起来是开着的却从未生效。
+* NCP-URL 重编码（`internal/norm`）按 v0.11 §3.4 使用保留集 `A-Za-z0-9 - _ . ~ ! * ( )`，`%HH` 一律大写。相比 v0.10 只多了 `! * ( )` 三个字符，而「只含旧保留集的路径在新旧规则下产物相同」（规范规则 9），所以历史种子不需要因为这次升级而重打包。
 * 清单签名使用 Minisign 的**预哈希**算法（`ED`，对 BLAKE2b-512 摘要签名），与官方 CLI 默认一致；验签同时接受旧的 `Ed`，因此已发布的旧清单不会失效。
 * `mojang.assets_base_url` 默认 `https://resources.download.minecraft.net`，只有自建镜像或本地联调才需要改它。
 * 内置 HTTP 服务只用于本地验证；生产请把 `http_listen` 改到 `127.0.0.1:8080` 或用反代挡在前面——它没有任何鉴权。
@@ -114,9 +123,11 @@ docker build --build-arg GO_VERSION=1.27 \
 
 * 密钥的生成与存放见下面的「私钥放在数据卷之外」：私钥不在数据卷里，且以只读方式挂进来。
 * 本地输出文件夹默认挂载在 `./data/output/local-http`，内置 HTTP 服务默认监听 `:8080`：
-  * 清单地址：`http://<your-host>:8080/v010/minecraft/latest.json`
-  * 签名地址：`http://<your-host>:8080/v010/minecraft/latest.json.minisig`
-  * 种子目录：`http://<your-host>:8080/v010/minecraft/torrents/<torrenthash>.torrent`
+  * 清单地址：`http://<your-host>:8080/v011/minecraft/latest.json`
+  * 签名地址：`http://<your-host>:8080/v011/minecraft/latest.json.minisig`
+  * 种子目录（跨命名空间与新老协议版本共享，只存一份）：`http://<your-host>:8080/assets/torrents/<torrenthash>.torrent`
+  * 入口索引文档（v0.11 外置，文件名即其自身内容的 SHA-256，同样共享）：`http://<your-host>:8080/assets/nsci/<sha256>.json`——具体哈希由 `latest.json` 的 `nsci` 字段给出，不需要手工拼接。
+  * 独立单文件（同样按 SHA-256 命名，无扩展名）：`http://<your-host>:8080/assets/files/<sha256>`——哈希取自 `assets.direct_file` 的 Key。
 
 ### 3. 私钥放在数据卷之外
 

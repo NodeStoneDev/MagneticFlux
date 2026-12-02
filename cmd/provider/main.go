@@ -16,6 +16,7 @@ import (
 
 	"github.com/NodeStoneDev/magneticflux/internal/config"
 	"github.com/NodeStoneDev/magneticflux/internal/preflight"
+	"github.com/NodeStoneDev/magneticflux/internal/protocol"
 	"github.com/NodeStoneDev/magneticflux/internal/service"
 	"github.com/NodeStoneDev/magneticflux/internal/signer"
 	"github.com/NodeStoneDev/magneticflux/internal/state"
@@ -260,6 +261,13 @@ func withCORSAndMIME(next http.Handler) http.Handler {
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		} else if strings.HasSuffix(r.URL.Path, ".minisig") {
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		} else if strings.Contains(r.URL.Path, "/"+protocol.SharedAssetsPrefix+"/files/") {
+			// Standalone files are stored under their content hash and therefore have no
+			// extension to sniff. They are arbitrary whole files (a JSON manifest, a jar, a
+			// zip), so the honest answer is "some bytes": octet-stream never tempts a browser
+			// into rendering them, and it stops net/http from sniffing a content type out of
+			// the payload.
+			w.Header().Set("Content-Type", "application/octet-stream")
 		}
 		next.ServeHTTP(w, r)
 	})

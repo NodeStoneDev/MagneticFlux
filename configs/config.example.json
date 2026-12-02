@@ -12,7 +12,7 @@
   },
   "protocols": {
     "enabled": [
-      "v010"
+      "v011"
     ]
   },
   "mojang": {

@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"net/url"
 	"strings"
 	"time"
 
@@ -28,13 +27,12 @@ func (b *Builder) FileType() string {
 	return "nscl/v0.10"
 }
 
-func (b *Builder) TorrentRelativePath(namespace, infoHashV2 string) string {
-	return fmt.Sprintf("v010/%s/torrents/%s.torrent", namespace, strings.ToLower(infoHashV2))
-}
-
 func (b *Builder) NSCLRelativePath(namespace string) string {
 	return fmt.Sprintf("v010/%s/latest.json", namespace)
 }
+
+// A torrent's key is not version-specific any more, so there is no TorrentRelativePath method:
+// both v0.10 and v0.11 build it with protocol.TorrentObjectPath.
 
 // NSCLDocument matches the NCP v0.10 manifest schema defined by
 // docs/PROTOCOL_SPECIFICATION.md in NodeStoneDev/Compass (sections 2 and 4).
@@ -71,6 +69,12 @@ type IntegratedPayload struct {
 	Payload string `json:"payload"`
 }
 
+// SideObjects implements protocol.VersionBuilder. v0.10 keeps the entry map inline in
+// `latest.json`, so there is nothing content-addressed to publish next to the manifest.
+func (b *Builder) SideObjects(_ *protocol.BuildContext) ([]protocol.SideObject, error) {
+	return nil, nil
+}
+
 func (b *Builder) BuildNSCL(ctx *protocol.BuildContext, bucketOpts protocol.BucketDeliveryOptions) ([]byte, error) {
 	rawKV := make(map[string]string)
 	torrents := make(map[string]TorrentRecord)
@@ -94,7 +98,6 @@ func (b *Builder) BuildNSCL(ctx *protocol.BuildContext, bucketOpts protocol.Buck
 	}
 
 	// 2. Major version full torrents (e.g. minecraft-1.21-full) -> bucket-specific delivery.url + delivery.magnetic
-	baseURL := strings.TrimRight(strings.TrimSpace(bucketOpts.PublicBaseURL), "/")
 	for _, mt := range ctx.MajorTorrents {
 		hash := strings.ToLower(mt.InfoHashV2)
 		for _, entryURL := range mt.EntryURLs {
@@ -105,15 +108,15 @@ func (b *Builder) BuildNSCL(ctx *protocol.BuildContext, bucketOpts protocol.Buck
 			rawKV[nsfid] = hash
 		}
 
-		relTorrentPath := b.TorrentRelativePath(ctx.Namespace, hash)
+		relTorrentPath := protocol.TorrentObjectPath(hash)
 		// The object key inside the bucket carries the configured prefix, so the URL handed to
 		// clients must carry it too; otherwise every prefix != "" deployment serves a 404 here
 		// and clients silently fall back to direct HTTPS.
-		torrentHTTPURL := fmt.Sprintf("%s/%s", baseURL, joinObjectPath(bucketOpts.ObjectPrefix, relTorrentPath))
+		torrentHTTPURL := protocol.ObjectURL(bucketOpts.PublicBaseURL, bucketOpts.ObjectPrefix, relTorrentPath)
 
 		delivery := DeliveryBlock{
 			URL:      []string{torrentHTTPURL},
-			Magnetic: buildMagnetURI(hash, mt.Name, bucketOpts.Trackers),
+			Magnetic: protocol.BuildMagnetURI(hash, mt.Name, bucketOpts.Trackers),
 		}
 		if bucketOpts.InlineTorrent && len(mt.TorrentBytes) > 0 {
 			delivery.Integrated = &IntegratedPayload{
@@ -152,39 +155,4 @@ func (b *Builder) BuildNSCL(ctx *protocol.BuildContext, bucketOpts protocol.Buck
 		return nil, fmt.Errorf("encode nscl: %w", err)
 	}
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
-}
-
-// joinObjectPath joins the bucket key prefix and a relative path without producing double slashes.
-func joinObjectPath(prefix, rel string) string {
-	prefix = strings.Trim(prefix, "/")
-	rel = strings.TrimPrefix(rel, "/")
-	if prefix == "" {
-		return rel
-	}
-	return prefix + "/" + rel
-}
-
-// queryEscape escapes a magnet parameter value using RFC 3986 style percent encoding. net/url's
-// QueryEscape encodes spaces as "+", which is legal in application/x-www-form-urlencoded but not
-// in a URI query, and some BitTorrent clients hand it to the filesystem verbatim.
-func queryEscape(s string) string {
-	return strings.ReplaceAll(url.QueryEscape(s), "+", "%20")
-}
-
-func buildMagnetURI(infoHashV2, displayName string, trackers []string) string {
-	var sb strings.Builder
-	sb.WriteString("magnet:?xt=urn:btmh:1220")
-	sb.WriteString(strings.ToLower(infoHashV2))
-	if displayName != "" {
-		sb.WriteString("&dn=")
-		sb.WriteString(queryEscape(displayName))
-	}
-	for _, tr := range trackers {
-		trimmed := strings.TrimSpace(tr)
-		if trimmed != "" {
-			sb.WriteString("&tr=")
-			sb.WriteString(queryEscape(trimmed))
-		}
-	}
-	return sb.String()
 }

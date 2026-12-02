@@ -50,6 +50,9 @@ func buildDoc(t *testing.T, opts protocol.BucketDeliveryOptions) NSCLDocument {
 // The object key inside the bucket carries the configured prefix. If delivery.url omits it every
 // client asks for a key that does not exist, gets a 404, and silently falls back to direct HTTPS —
 // P2P delivery then looks enabled while never being used.
+//
+// The key itself is shared (`assets/torrents/...`): it names bytes, not a namespace or a protocol
+// version, so v0.10 and v0.11 announce the very same object.
 func TestDeliveryURLIncludesBucketPrefix(t *testing.T) {
 	doc := buildDoc(t, protocol.BucketDeliveryOptions{
 		BucketName:    "r2",
@@ -62,7 +65,7 @@ func TestDeliveryURLIncludesBucketPrefix(t *testing.T) {
 	if len(urls) != 1 {
 		t.Fatalf("delivery.url = %v, want exactly one entry", urls)
 	}
-	want := "https://cdn.example.com/mirror/v010/v010/minecraft/torrents/" + hash + ".torrent"
+	want := "https://cdn.example.com/mirror/v010/assets/torrents/" + hash + ".torrent"
 	if urls[0] != want {
 		t.Fatalf("delivery.url = %q, want %q", urls[0], want)
 	}
@@ -75,7 +78,7 @@ func TestDeliveryURLWithoutPrefixIsUnchanged(t *testing.T) {
 		Trackers:      []string{"https://tracker.example.com/announce"},
 	})
 	hash := strings.Repeat("cd", 32)
-	want := "https://cdn.example.com/v010/minecraft/torrents/" + hash + ".torrent"
+	want := "https://cdn.example.com/assets/torrents/" + hash + ".torrent"
 	if got := doc.Assets.Torrents[hash].Delivery.URL[0]; got != want {
 		t.Fatalf("delivery.url = %q, want %q", got, want)
 	}
@@ -101,9 +104,10 @@ func TestManifestKeepsAmpersandsLiteral(t *testing.T) {
 }
 
 // NCP requires at least one &tr= per magnet link. A tracker list of one URL must therefore produce
-// exactly one, and the display name must not carry a "+" for spaces.
+// exactly one, and the display name must not carry a "+" for spaces. The helper is shared with
+// v011, so this test pins the behaviour for both protocol versions.
 func TestMagnetCarriesTrackerAndPercentEncodesSpaces(t *testing.T) {
-	uri := buildMagnetURI(strings.Repeat("cd", 32), "minecraft 1.21 full", []string{"https://tracker.example.com/announce"})
+	uri := protocol.BuildMagnetURI(strings.Repeat("cd", 32), "minecraft 1.21 full", []string{"https://tracker.example.com/announce"})
 	if !strings.Contains(uri, "&dn=minecraft%201.21%20full") {
 		t.Fatalf("display name not percent encoded: %s", uri)
 	}
@@ -126,8 +130,8 @@ func TestJoinObjectPath(t *testing.T) {
 		{"mirror/", "/v010/x", "mirror/v010/x"},
 	}
 	for _, c := range cases {
-		if got := joinObjectPath(c.prefix, c.rel); got != c.want {
-			t.Fatalf("joinObjectPath(%q, %q) = %q, want %q", c.prefix, c.rel, got, c.want)
+		if got := protocol.JoinObjectPath(c.prefix, c.rel); got != c.want {
+			t.Fatalf("JoinObjectPath(%q, %q) = %q, want %q", c.prefix, c.rel, got, c.want)
 		}
 	}
 }

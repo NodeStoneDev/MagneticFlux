@@ -121,7 +121,8 @@ func NormalizeURL(rawURL string) (normalizedURL string, segments []string, err e
 		return "", nil, fmt.Errorf("url %q has empty file path", rawURL)
 	}
 
-	// Re-encode each segment per RFC 3986 unreserved characters: ALPHA / DIGIT / "-" / "." / "_" / "~"
+	// Re-encode each segment with the NCP v0.11 unreserved set so the NSFID a client computes from
+	// the reconstructed URL is byte-identical to the one this provider publishes.
 	encodedParts := make([]string, len(parts))
 	for i, seg := range parts {
 		encodedParts[i] = EncodeRFC3986Segment(seg)
@@ -191,8 +192,17 @@ func validateHostName(host string) error {
 	return nil
 }
 
-// EncodeRFC3986Segment percent-encodes a single path segment leaving only RFC 3986 unreserved
-// characters (A-Z, a-z, 0-9, '-', '.', '_', '~') unescaped, with uppercase hex digits.
+// unreservedExtra are the sub-delimiters NCP v0.11 added to the set a path segment keeps
+// unescaped ("A-Za-z0-9 - _ . ~ ! * ( )"). They appear in real Mojang artefact names such as the
+// snapshot library versions `1.0(2024)*`; escaping them produced an NSFID that a v0.11 client
+// never asks for. Rule 9 of the specification keeps the change safe: a segment made only of the
+// older set encodes identically under both rule sets, so torrents packed before this change need
+// no repack.
+const unreservedExtra = "!*()"
+
+// EncodeRFC3986Segment percent-encodes a single path segment leaving only the characters NCP
+// v0.11 declares unreserved (A-Z, a-z, 0-9, '-', '.', '_', '~' and the sub-delimiters '!', '*',
+// '(', ')'), with uppercase hex digits.
 func EncodeRFC3986Segment(seg string) string {
 	var sb strings.Builder
 	for i := 0; i < len(seg); i++ {
@@ -200,7 +210,8 @@ func EncodeRFC3986Segment(seg string) string {
 		if (b >= 'A' && b <= 'Z') ||
 			(b >= 'a' && b <= 'z') ||
 			(b >= '0' && b <= '9') ||
-			b == '-' || b == '.' || b == '_' || b == '~' {
+			b == '-' || b == '.' || b == '_' || b == '~' ||
+			strings.IndexByte(unreservedExtra, b) >= 0 {
 			sb.WriteByte(b)
 		} else {
 			fmt.Fprintf(&sb, "%%%02X", b)
@@ -209,7 +220,7 @@ func EncodeRFC3986Segment(seg string) string {
 	return sb.String()
 }
 
-// URLToNSFID converts an official URL into an NCP v0.10.0 NSFID (`url:<Base64>`).
+// URLToNSFID converts an official URL into an NCP v0.11 NSFID (`url:<Base64>`).
 func URLToNSFID(rawURL string) (string, error) {
 	normURL, _, err := NormalizeURL(rawURL)
 	if err != nil {

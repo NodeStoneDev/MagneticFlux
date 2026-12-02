@@ -58,3 +58,73 @@ func TestURLToNSFID_OfficialVectors(t *testing.T) {
 		}
 	}
 }
+
+// NCP v0.11 rule 3 widened the re-encoding reserved set from `-._~` to
+// `A-Za-z0-9 - _ . ~ ! * ( )`. Snapshot library paths are full of `!`, `*` and parentheses
+// (`org/lwjgl/lwjgl/3.3.3+lwjgl-3.3.3(?!).jar` style names), and escaping them would produce a
+// URL that no longer matches what the origin server serves.
+func TestEncodeRFC3986SegmentWidenedReservedSet(t *testing.T) {
+	unchanged := []string{
+		"abcXYZ019", "-", ".", "_", "~", "!", "*", "(", ")",
+		"lwjgl-3.3.3(!)", "1.21.4-pre*1",
+	}
+	for _, seg := range unchanged {
+		if got := EncodeRFC3986Segment(seg); got != seg {
+			t.Errorf("EncodeRFC3986Segment(%q) = %q, want it left literal", seg, got)
+		}
+	}
+
+	escaped := map[string]string{
+		" ":  "%20",
+		"+":  "%2B",
+		"/":  "%2F",
+		"\\": "%5C",
+		"#":  "%23",
+		"?":  "%3F",
+		"%":  "%25",
+		"&":  "%26",
+		"=":  "%3D",
+		"@":  "%40",
+		"'":  "%27",
+		"$":  "%24",
+		",":  "%2C",
+		":":  "%3A",
+		";":  "%3B",
+	}
+	for raw, want := range escaped {
+		if got := EncodeRFC3986Segment(raw); got != want {
+			t.Errorf("EncodeRFC3986Segment(%q) = %q, want %q", raw, got, want)
+		}
+	}
+
+	// Hex digits are uppercase (§3.4 rule 3), never lowercase.
+	if got := EncodeRFC3986Segment("\x00"); got != "%00" {
+		t.Errorf("EncodeRFC3986Segment(NUL) = %q, want %q", got, "%00")
+	}
+	if got := EncodeRFC3986Segment("é"); got != "%C3%A9" {
+		t.Errorf("EncodeRFC3986Segment(é) = %q, want %q", got, "%C3%A9")
+	}
+}
+
+// Rule 9: a path made only of the pre-v0.11 reserved set must normalise identically under both
+// rules, otherwise every existing torrent would need repacking just to upgrade the provider.
+func TestRule9OldReservedSetPathsAreStable(t *testing.T) {
+	for _, raw := range []string{
+		"https://piston-meta.mojang.com/mc/game/version_manifest_v2.json",
+		"https://libraries.minecraft.net/org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3.jar",
+		"https://piston-meta.mojang.com/v1/packages/17c54eb33b5d4a8f9c04eb1234567890abcdef01/1.21.4.json",
+	} {
+		normURL, segs, err := NormalizeURL(raw)
+		if err != nil {
+			t.Fatalf("NormalizeURL(%q): %v", raw, err)
+		}
+		if normURL != raw {
+			t.Errorf("NormalizeURL(%q) = %q, want the input unchanged", raw, normURL)
+		}
+		for _, seg := range segs {
+			if got := EncodeRFC3986Segment(seg); got != seg {
+				t.Errorf("segment %q was re-encoded to %q; paths in the old reserved set must be stable", seg, got)
+			}
+		}
+	}
+}

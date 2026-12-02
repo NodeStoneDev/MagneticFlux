@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -164,10 +165,38 @@ func TestValidateRejectsBadNamespace(t *testing.T) {
 }
 
 func TestValidateRejectsUnsupportedProtocol(t *testing.T) {
-	body := strings.Replace(validConfigJSON, `"mojang": {`, `"protocols": {"enabled": ["v011"]}, "mojang": {`, 1)
+	body := strings.Replace(validConfigJSON, `"mojang": {`, `"protocols": {"enabled": ["v012"]}, "mojang": {`, 1)
 	_, err := Load(writeConfig(t, body))
-	if err == nil || !strings.Contains(err.Error(), "v011") {
+	if err == nil || !strings.Contains(err.Error(), "v012") {
 		t.Fatalf("expected an unsupported-protocol error, got: %v", err)
+	}
+}
+
+// Both implemented protocol versions are selectable, and an empty list still defaults to the
+// current one rather than failing.
+func TestValidateAcceptsImplementedProtocols(t *testing.T) {
+	for _, protocols := range [][]string{{"v010"}, {"v011"}, {"v010", "v011"}} {
+		quoted, err := json.Marshal(protocols)
+		if err != nil {
+			t.Fatalf("marshal %v: %v", protocols, err)
+		}
+		body := strings.Replace(validConfigJSON, `"mojang": {`, `"protocols": {"enabled": `+string(quoted)+`}, "mojang": {`, 1)
+		cfg, err := Load(writeConfig(t, body))
+		if err != nil {
+			t.Fatalf("protocols %v should be accepted, got: %v", protocols, err)
+		}
+		if len(cfg.Protocols.Enabled) != len(protocols) {
+			t.Fatalf("protocols %v round-tripped as %v", protocols, cfg.Protocols.Enabled)
+		}
+	}
+
+	body := strings.Replace(validConfigJSON, `"mojang": {`, `"protocols": {"enabled": []}, "mojang": {`, 1)
+	cfg, err := Load(writeConfig(t, body))
+	if err != nil {
+		t.Fatalf("an empty protocol list should fall back to the default, got: %v", err)
+	}
+	if len(cfg.Protocols.Enabled) != 1 || cfg.Protocols.Enabled[0] != "v011" {
+		t.Fatalf("empty protocol list should default to [v011], got %v", cfg.Protocols.Enabled)
 	}
 }
 

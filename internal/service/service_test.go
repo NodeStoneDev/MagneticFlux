@@ -20,7 +20,7 @@ import (
 
 	"github.com/NodeStoneDev/magneticflux/internal/config"
 	"github.com/NodeStoneDev/magneticflux/internal/norm"
-	"github.com/NodeStoneDev/magneticflux/internal/protocol/v010"
+	"github.com/NodeStoneDev/magneticflux/internal/protocol/v011"
 	"github.com/NodeStoneDev/magneticflux/internal/signer"
 )
 
@@ -29,7 +29,7 @@ import (
 //  2. Downloading version JSON, asset_index JSON, client.jar, libraries, and assets/objects
 //  3. Keeping local files in `<cache_dir>/files/<host>/<unescaped_path>` and reusing them
 //  4. Packing into a BitTorrent v2 `.torrent` with configurable `piece_length`
-//  5. Generating `/v010` modular protocol output
+//  5. Generating `/v011` modular protocol output with an externalised, content-addressed `nsci` document
 //  6. Publishing to multiple buckets (Local HTTP output folder + S3-compatible bucket + secondary Local CDN bucket)
 //  7. Verifying that each bucket receives a DIFFERENT `latest.json` (with its own `delivery.url`) and a valid Minisign signature
 //  8. Adding a new point version (`1.21.4`) to the whitelist and verifying incremental re-packing reuses existing cached files
@@ -232,7 +232,7 @@ func TestEndToEnd_MultiBucket_IncrementalPack(t *testing.T) {
 	cfg.Server.HTTPServeDir = ""
 	cfg.Storage.CacheDir = cacheDir
 	cfg.Storage.StateFile = stateFile
-	cfg.Protocols.Enabled = []string{"v010"}
+	cfg.Protocols.Enabled = []string{"v011"}
 	cfg.Mojang.ManifestURL = upstreamSrv.URL + "/mc/game/version_manifest_v2.json"
 	cfg.Mojang.AssetsBaseURL = upstreamSrv.URL + "/assets"
 	cfg.Mojang.Whitelist = config.WhitelistConfig{
@@ -299,21 +299,21 @@ func TestEndToEnd_MultiBucket_IncrementalPack(t *testing.T) {
 	}
 
 	// Verify local bucket-hk and bucket-us have DIFFERENT latest.json files and valid Minisign signatures
-	hkNSCLBytes, err := os.ReadFile(filepath.Join(localBucket1Dir, "v010", "minecraft", "latest.json"))
+	hkNSCLBytes, err := os.ReadFile(filepath.Join(localBucket1Dir, "v011", "minecraft", "latest.json"))
 	if err != nil {
-		t.Fatalf("read hk v010 latest.json: %v", err)
+		t.Fatalf("read hk v011 latest.json: %v", err)
 	}
-	hkSigBytes, err := os.ReadFile(filepath.Join(localBucket1Dir, "v010", "minecraft", "latest.json.minisig"))
+	hkSigBytes, err := os.ReadFile(filepath.Join(localBucket1Dir, "v011", "minecraft", "latest.json.minisig"))
 	if err != nil {
-		t.Fatalf("read hk v010 latest.json.minisig: %v", err)
+		t.Fatalf("read hk v011 latest.json.minisig: %v", err)
 	}
-	usNSCLBytes, err := os.ReadFile(filepath.Join(localBucket2Dir, "v010", "minecraft", "latest.json"))
+	usNSCLBytes, err := os.ReadFile(filepath.Join(localBucket2Dir, "v011", "minecraft", "latest.json"))
 	if err != nil {
-		t.Fatalf("read us v010 latest.json: %v", err)
+		t.Fatalf("read us v011 latest.json: %v", err)
 	}
-	usSigBytes, err := os.ReadFile(filepath.Join(localBucket2Dir, "v010", "minecraft", "latest.json.minisig"))
+	usSigBytes, err := os.ReadFile(filepath.Join(localBucket2Dir, "v011", "minecraft", "latest.json.minisig"))
 	if err != nil {
-		t.Fatalf("read us v010 latest.json.minisig: %v", err)
+		t.Fatalf("read us v011 latest.json.minisig: %v", err)
 	}
 
 	if bytes.Equal(hkNSCLBytes, usNSCLBytes) {
@@ -337,12 +337,12 @@ func TestEndToEnd_MultiBucket_IncrementalPack(t *testing.T) {
 		t.Errorf("us trusted comment = %q, expected bucket:local-us", usTrusted)
 	}
 
-	// Parse hk v010 latest.json and verify torrent exists in the output directory
-	var hkDoc v010.NSCLDocument
+	// Parse hk v011 latest.json and verify torrent exists in the output directory
+	var hkDoc v011.NSCLDocument
 	if err := json.Unmarshal(hkNSCLBytes, &hkDoc); err != nil {
 		t.Fatalf("unmarshal hk latest.json: %v", err)
 	}
-	if hkDoc.FileType != "nscl/v0.10" || hkDoc.Revision != 1 {
+	if hkDoc.FileType != "nscl/v0.11" || hkDoc.Revision != 1 {
 		t.Errorf("unexpected hkDoc header: filetype=%s, rev=%d", hkDoc.FileType, hkDoc.Revision)
 	}
 
@@ -350,12 +350,12 @@ func TestEndToEnd_MultiBucket_IncrementalPack(t *testing.T) {
 	for h, rec := range hkDoc.Assets.Torrents {
 		if len(rec.Delivery.URL) > 0 {
 			hashCycle1 = h
-			wantURL := fmt.Sprintf("https://hk-mirror.nodestone.io/v010/minecraft/torrents/%s.torrent", h)
+			wantURL := fmt.Sprintf("https://hk-mirror.nodestone.io/assets/torrents/%s.torrent", h)
 			if rec.Delivery.URL[0] != wantURL {
 				t.Errorf("hk delivery.url[0] = %q, want %q", rec.Delivery.URL[0], wantURL)
 			}
 			// Check the torrent file exists in the output folder
-			torrentPath := filepath.Join(localBucket1Dir, "v010", "minecraft", "torrents", h+".torrent")
+			torrentPath := filepath.Join(localBucket1Dir, "assets", "torrents", h+".torrent")
 			if st, err := os.Stat(torrentPath); err != nil || st.Size() == 0 {
 				t.Errorf("expected torrent file at %s", torrentPath)
 			}
@@ -365,16 +365,21 @@ func TestEndToEnd_MultiBucket_IncrementalPack(t *testing.T) {
 		t.Fatalf("no major torrent found in hk latest.json")
 	}
 
-	// Verify S3 bucket received v010 objects with its own public_base_url ("https://r2-cdn.nodestone.io")
+	// Verify S3 bucket received v011 objects with its own public_base_url ("https://r2-cdn.nodestone.io")
 	s3Mu.Lock()
-	s3NSCLBytes, ok := s3Objects["/magneticflux-r2/v010/minecraft/latest.json"]
-	s3SigBytes, okSig := s3Objects["/magneticflux-r2/v010/minecraft/latest.json.minisig"]
-	_, okTorrent := s3Objects[fmt.Sprintf("/magneticflux-r2/v010/minecraft/torrents/%s.torrent", hashCycle1)]
-	s3Mu.Unlock()
-	if !ok || !okSig || !okTorrent {
-		t.Fatalf("S3 bucket missing expected objects (nscl=%v, sig=%v, torrent=%v)", ok, okSig, okTorrent)
+	s3NSCLBytes, ok := s3Objects["/magneticflux-r2/v011/minecraft/latest.json"]
+	s3SigBytes, okSig := s3Objects["/magneticflux-r2/v011/minecraft/latest.json.minisig"]
+	_, okTorrent := s3Objects[fmt.Sprintf("/magneticflux-r2/assets/torrents/%s.torrent", hashCycle1)]
+	nsciHashCycle1 := strings.TrimPrefix(hkDoc.NSCI, "sha256:")
+	var okNsci bool
+	if nsciHashCycle1 != "" {
+		_, okNsci = s3Objects["/magneticflux-r2/assets/nsci/"+nsciHashCycle1+".json"]
 	}
-	if !strings.Contains(string(s3NSCLBytes), "https://r2-cdn.nodestone.io/v010/minecraft/torrents/") {
+	s3Mu.Unlock()
+	if !ok || !okSig || !okTorrent || !okNsci {
+		t.Fatalf("S3 bucket missing expected objects (nscl=%v, sig=%v, torrent=%v, nsci=%v)", ok, okSig, okTorrent, okNsci)
+	}
+	if !strings.Contains(string(s3NSCLBytes), "https://r2-cdn.nodestone.io/assets/torrents/") {
 		t.Errorf("S3 latest.json did not contain S3 bucket's public_base_url")
 	}
 	if _, err := signer.Verify(svc.PublicKeyString(), s3NSCLBytes, s3SigBytes); err != nil {
@@ -411,11 +416,11 @@ func TestEndToEnd_MultiBucket_IncrementalPack(t *testing.T) {
 	}
 
 	// Verify old major torrent hash was replaced in latest.json by the new 1.21-full hash
-	hkNSCLBytes2, err := os.ReadFile(filepath.Join(localBucket1Dir, "v010", "minecraft", "latest.json"))
+	hkNSCLBytes2, err := os.ReadFile(filepath.Join(localBucket1Dir, "v011", "minecraft", "latest.json"))
 	if err != nil {
-		t.Fatalf("read hk v010 latest.json rev 2: %v", err)
+		t.Fatalf("read hk v011 latest.json rev 2: %v", err)
 	}
-	var hkDoc2 v010.NSCLDocument
+	var hkDoc2 v011.NSCLDocument
 	if err := json.Unmarshal(hkNSCLBytes2, &hkDoc2); err != nil {
 		t.Fatalf("unmarshal hk latest.json rev 2: %v", err)
 	}
@@ -423,9 +428,68 @@ func TestEndToEnd_MultiBucket_IncrementalPack(t *testing.T) {
 		t.Errorf("expected old major torrent hash %s to be replaced in assets.torrents", hashCycle1)
 	}
 
+	// v0.11 keeps the entry index in a separate, content-addressed object: `nsci` is a pointer,
+	// and the document it names must exist in the bucket under its own hash. Re-read it and make
+	// sure the pointer, the object name and the direct_file entry all agree.
 	manifestNSFID, _ := norm.URLToNSFID(cfg.Mojang.ManifestURL)
-	if _, ok := hkDoc2.NSCI.RawKV[manifestNSFID]; !ok {
-		t.Errorf("expected version_manifest_v2.json NSFID %s in nsci.raw_kv", manifestNSFID)
+	nsciHash := strings.TrimPrefix(hkDoc2.NSCI, "sha256:")
+	if len(nsciHash) != 64 {
+		t.Fatalf("hk nsci pointer %q is not a sha256 digest", hkDoc2.NSCI)
+	}
+	nsciPath := filepath.Join(localBucket1Dir, "assets", "nsci", nsciHash+".json")
+	nsciBytes, err := os.ReadFile(nsciPath)
+	if err != nil {
+		t.Fatalf("read externalised nsci document %s: %v", nsciPath, err)
+	}
+	sum := sha256.Sum256(nsciBytes)
+	if got := hex.EncodeToString(sum[:]); got != nsciHash {
+		t.Errorf("nsci object %s hashes to %s, but the pointer says %s", nsciPath, got, nsciHash)
+	}
+	rec, ok := hkDoc2.Assets.DirectFile[nsciHash]
+	if !ok {
+		t.Fatalf("nsci document %s is not announced in assets.direct_file", nsciHash)
+	}
+	wantNsciURL := fmt.Sprintf("https://hk-mirror.nodestone.io/assets/nsci/%s.json", nsciHash)
+	if len(rec.Delivery.URL) == 0 || rec.Delivery.URL[0] != wantNsciURL {
+		t.Errorf("nsci delivery.url = %v, want %q", rec.Delivery.URL, wantNsciURL)
+	}
+	var rawKV struct {
+		RawKV map[string]string `json:"raw_kv"`
+	}
+	if err := json.Unmarshal(nsciBytes, &rawKV); err != nil {
+		t.Fatalf("unmarshal nsci document: %v", err)
+	}
+	if _, ok := rawKV.RawKV[manifestNSFID]; !ok {
+		t.Errorf("expected version_manifest_v2.json NSFID %s in the externalised nsci document", manifestNSFID)
+	}
+	// The manifest itself is externalised too: the entry resolves to its whole-file SHA-256, that
+	// hash is an assets.direct_file key, and the body lives in the bucket under the same name.
+	manifestHash := rawKV.RawKV[manifestNSFID]
+	manifestRec, ok := hkDoc2.Assets.DirectFile[manifestHash]
+	if !ok {
+		t.Fatalf("version_manifest_v2.json hash %s is not announced in assets.direct_file", manifestHash)
+	}
+	if manifestRec.Delivery.Integrated != nil {
+		t.Errorf("version_manifest_v2.json is still inlined in latest.json")
+	}
+	wantManifestURL := fmt.Sprintf("https://hk-mirror.nodestone.io/assets/files/%s", manifestHash)
+	if len(manifestRec.Delivery.URL) == 0 || manifestRec.Delivery.URL[0] != wantManifestURL {
+		t.Errorf("manifest delivery.url = %v, want %q", manifestRec.Delivery.URL, wantManifestURL)
+	}
+	manifestBytes, err := os.ReadFile(filepath.Join(localBucket1Dir, "assets", "files", manifestHash))
+	if err != nil {
+		t.Fatalf("read externalised manifest object: %v", err)
+	}
+	if got := sha256.Sum256(manifestBytes); hex.EncodeToString(got[:]) != manifestHash {
+		t.Errorf("externalised manifest object is not named after its own hash")
+	}
+	// The manifest body must not carry the whole index inline any more: that is the point of the
+	// externalisation, and a regression here would silently restore a multi-hundred-KB manifest.
+	if bytes.Contains(hkNSCLBytes2, []byte(`"raw_kv"`)) {
+		t.Errorf("latest.json still inlines the nsci raw_kv map")
+	}
+	if len(hkNSCLBytes2) > 8<<10 {
+		t.Errorf("latest.json is %d bytes; with nsci and standalone files externalised it should stay small", len(hkNSCLBytes2))
 	}
 }
 

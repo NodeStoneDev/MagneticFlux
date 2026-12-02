@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -21,6 +20,7 @@ import (
 	"github.com/NodeStoneDev/magneticflux/internal/packer"
 	"github.com/NodeStoneDev/magneticflux/internal/protocol"
 	_ "github.com/NodeStoneDev/magneticflux/internal/protocol/v010"
+	_ "github.com/NodeStoneDev/magneticflux/internal/protocol/v011"
 	"github.com/NodeStoneDev/magneticflux/internal/publisher"
 	"github.com/NodeStoneDev/magneticflux/internal/signer"
 	"github.com/NodeStoneDev/magneticflux/internal/state"
@@ -32,7 +32,7 @@ import (
 // 3. Check if any major group has new unpacked versions (or if force/initial publish is needed)
 // 4. Download missing files to the persistent local asset pool (`<cache_dir>/files/<host>/<unescaped_path>`)
 // 5. Compute/retrieve cached BEP-52 Merkle hashes and pack BitTorrent v2 `.torrent` files
-// 6. Build bucket-specific NSCL (`latest.json`) across all enabled NCP protocol versions (`/v010`, ...)
+// 6. Build bucket-specific NSCL (`latest.json`) across all enabled NCP protocol versions (`/v011`, ...)
 // 7. Sign each bucket's NSCL with Minisign and upload/write to all configured buckets (Local HTTP dir + S3 buckets)
 type ProviderService struct {
 	cfg      *config.Config
@@ -391,37 +391,42 @@ func (s *ProviderService) SyncOnce(ctx context.Context, forcePublish bool) (bool
 	return true, newRev, nil
 }
 
-// pruneStaleTorrents deletes `.torrent` objects under each protocol's torrent directory that are not
-// referenced by the manifest just published. It only ever touches that one directory prefix.
+// pruneStaleTorrents deletes `.torrent` objects in the shared `assets/torrents/` directory that are
+// not referenced by the manifest just published. It only ever touches that directory.
+//
+// Torrents are shared across namespaces and protocol versions, so the live set is the union over
+// every enabled protocol: a torrent still announced by one of them must survive.
+//
+// v0.11 also publishes content-addressed side objects (`assets/nsci/<sha256>.json`,
+// `assets/files/<sha256>`). They are deliberately NOT pruned: an object's name is the hash of its
+// bytes, so a stale one can never be served for a fresh pointer, and deleting a hash an old
+// `latest.json` still references would break clients that cached that revision. Leaving them costs
+// a few hundred KB and keeps every published revision resolvable.
 func (s *ProviderService) pruneStaleTorrents(buildCtx *protocol.BuildContext) {
 	live := make(map[string]bool, len(buildCtx.MajorTorrents))
-	for _, vb := range s.builders {
-		for _, mt := range buildCtx.MajorTorrents {
-			live[vb.TorrentRelativePath(buildCtx.Namespace, mt.InfoHashV2)] = true
-		}
+	for _, mt := range buildCtx.MajorTorrents {
+		live[protocol.TorrentObjectPath(mt.InfoHashV2)] = true
 	}
+	dir := protocol.TorrentObjectDir()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
 	for _, bp := range s.buckets {
-		for _, vb := range s.builders {
-			dir := path.Dir(vb.TorrentRelativePath(buildCtx.Namespace, "x")) + "/"
-			objects, err := bp.Storage.ListObjects(ctx, dir)
-			if err != nil {
-				log.Printf("[Prune] WARNING: bucket %q (%s) list %s: %v", bp.Config.Name, vb.VersionDir(), dir, err)
+		objects, err := bp.Storage.ListObjects(ctx, dir)
+		if err != nil {
+			log.Printf("[Prune] WARNING: bucket %q list %s: %v", bp.Config.Name, dir, err)
+			continue
+		}
+		for _, obj := range objects {
+			if !strings.HasSuffix(obj, ".torrent") || live[obj] {
 				continue
 			}
-			for _, obj := range objects {
-				if !strings.HasSuffix(obj, ".torrent") || live[obj] {
-					continue
-				}
-				if err := bp.Storage.DeleteObject(ctx, obj); err != nil {
-					log.Printf("[Prune] WARNING: bucket %q (%s) delete %s: %v", bp.Config.Name, vb.VersionDir(), obj, err)
-					continue
-				}
-				log.Printf("[Prune] bucket %q (%s) removed retired torrent %s", bp.Config.Name, vb.VersionDir(), obj)
+			if err := bp.Storage.DeleteObject(ctx, obj); err != nil {
+				log.Printf("[Prune] WARNING: bucket %q delete %s: %v", bp.Config.Name, obj, err)
+				continue
 			}
+			log.Printf("[Prune] bucket %q removed retired torrent %s", bp.Config.Name, obj)
 		}
 	}
 }

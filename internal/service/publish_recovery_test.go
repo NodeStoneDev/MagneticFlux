@@ -70,7 +70,7 @@ func tinyConfig(t *testing.T, tmpDir, manifestURL string, buckets []config.Bucke
 	cfg.Storage.StateFile = filepath.Join(tmpDir, "state.json")
 	cfg.Server.HTTPListen = ""
 	cfg.Server.HTTPServeDir = ""
-	cfg.Protocols.Enabled = []string{"v010"}
+	cfg.Protocols.Enabled = []string{"v011"}
 	cfg.Mojang.ManifestURL = manifestURL
 	cfg.Mojang.Whitelist = config.WhitelistConfig{
 		AllowTypes:    []string{"release"},
@@ -126,7 +126,7 @@ func TestPublishFailureIsRetriedAndRecovers(t *testing.T) {
 	if !svc.store.PublishPending() {
 		t.Fatalf("cycle 1 must leave the publish marked pending, otherwise it is never retried")
 	}
-	if _, statErr := os.Stat(filepath.Join(goodDir, "v010", "minecraft", "latest.json")); statErr != nil {
+	if _, statErr := os.Stat(filepath.Join(goodDir, "v011", "minecraft", "latest.json")); statErr != nil {
 		t.Fatalf("the first bucket is published before the second one fails, expected its manifest: %v", statErr)
 	}
 
@@ -162,10 +162,10 @@ func TestPublishFailureIsRetriedAndRecovers(t *testing.T) {
 		t.Fatalf("cycle 3 succeeded, the pending flag must be cleared")
 	}
 	for _, dir := range []string{goodDir, brokenDir} {
-		if _, statErr := os.Stat(filepath.Join(dir, "v010", "minecraft", "latest.json")); statErr != nil {
+		if _, statErr := os.Stat(filepath.Join(dir, "v011", "minecraft", "latest.json")); statErr != nil {
 			t.Fatalf("bucket %s is missing its manifest after recovery: %v", dir, statErr)
 		}
-		if _, statErr := os.Stat(filepath.Join(dir, "v010", "minecraft", "latest.json.minisig")); statErr != nil {
+		if _, statErr := os.Stat(filepath.Join(dir, "v011", "minecraft", "latest.json.minisig")); statErr != nil {
 			t.Fatalf("bucket %s is missing its signature after recovery: %v", dir, statErr)
 		}
 	}
@@ -185,11 +185,11 @@ func TestRevisionIsAdoptedFromPublishedManifest(t *testing.T) {
 	tmpDir := t.TempDir()
 	bucketDir := filepath.Join(tmpDir, "output", "live")
 
-	manifestPath := filepath.Join(bucketDir, "v010", "minecraft", "latest.json")
+	manifestPath := filepath.Join(bucketDir, "v011", "minecraft", "latest.json")
 	if err := os.MkdirAll(filepath.Dir(manifestPath), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	live := `{"filetype":"nscl/v0.10","namespace":"minecraft","revision":1090}`
+	live := `{"filetype":"nscl/v0.11","namespace":"minecraft","revision":1090}`
 	if err := os.WriteFile(manifestPath, []byte(live), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -216,11 +216,11 @@ func TestForeignNamespaceManifestIsRejected(t *testing.T) {
 	tmpDir := t.TempDir()
 	bucketDir := filepath.Join(tmpDir, "output", "foreign")
 
-	manifestPath := filepath.Join(bucketDir, "v010", "minecraft", "latest.json")
+	manifestPath := filepath.Join(bucketDir, "v011", "minecraft", "latest.json")
 	if err := os.MkdirAll(filepath.Dir(manifestPath), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	foreign := `{"filetype":"nscl/v0.10","namespace":"someone-else","revision":7}`
+	foreign := `{"filetype":"nscl/v0.11","namespace":"someone-else","revision":7}`
 	if err := os.WriteFile(manifestPath, []byte(foreign), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -268,7 +268,7 @@ func TestZeroMatchedGroupsRefusesToPublish(t *testing.T) {
 	if rev != 0 {
 		t.Fatalf("revision = %d, want 0: a refused cycle must not advance it", rev)
 	}
-	manifestPath := filepath.Join(outDir, "v010", "minecraft", "latest.json")
+	manifestPath := filepath.Join(outDir, "v011", "minecraft", "latest.json")
 	if _, statErr := os.Stat(manifestPath); statErr == nil {
 		t.Fatalf("%s must not exist after a refused cycle", manifestPath)
 	}
@@ -312,7 +312,7 @@ func TestStaleTorrentsArePruned(t *testing.T) {
 		t.Fatalf("first cycle: %v", err)
 	}
 
-	torrentDir := filepath.Join(outDir, "v010", "minecraft", "torrents")
+	torrentDir := filepath.Join(outDir, "assets", "torrents")
 	live, err := filepath.Glob(filepath.Join(torrentDir, "*.torrent"))
 	if err != nil || len(live) == 0 {
 		t.Fatalf("expected at least one published torrent, got %v (err=%v)", live, err)

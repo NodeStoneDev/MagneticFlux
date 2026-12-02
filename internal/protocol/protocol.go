@@ -9,7 +9,11 @@ import (
 )
 
 // RawFileArtifact represents a top-level standalone file (such as `version_manifest_v2.json`)
-// delivered via `delivery.integrated` with `type: "raw_file"`.
+// that a client fetches as a whole and never needs anything inside of.
+//
+// Under v0.10 such a file is delivered by `delivery.integrated` with `type: "raw_file"`; under
+// v0.11 it becomes an `assets.direct_file` entry (the container itself decides the payload type,
+// so no `type` field is emitted).
 type RawFileArtifact struct {
 	NormalizedURL string
 	SHA256Hex     string
@@ -46,21 +50,42 @@ type BucketDeliveryOptions struct {
 	InlineTorrent bool     // Whether to also include base64 torrent payload in delivery.integrated
 }
 
-// VersionBuilder defines the modular interface for an NCP protocol version (e.g. /v010).
+// SideObject is a bucket object that is published next to the manifest, addressed by the hash of
+// its own bytes rather than by the revision: an entry index document (>= v0.11), for example.
+//
+// Publishing these content-addressed objects is what keeps `latest.json` small and lets a CDN and
+// the client cache them across revisions: an unchanged index keeps its SHA-256, so its object is
+// already in the bucket and already in every client's cache.
+type SideObject struct {
+	// RelativePath is the object key inside the bucket, e.g. "assets/nsci/<sha>.json".
+	RelativePath string
+	// SHA256Hex is the lowercase hex SHA-256 of Content, i.e. the name of the object.
+	SHA256Hex string
+	Content   []byte
+	// ContentType is the media type used for the upload.
+	ContentType string
+}
+
+// VersionBuilder defines the modular interface for an NCP protocol version (e.g. /v010, /v011).
 type VersionBuilder interface {
-	// VersionDir returns the URL/directory prefix for this protocol version (e.g. "v010").
+	// VersionDir returns the URL/directory prefix for this protocol version (e.g. "v011").
 	VersionDir() string
 
-	// FileType returns the NSCL filetype header (currently "nscl/v0.10").
+	// FileType returns the NSCL filetype header (e.g. "nscl/v0.11").
 	FileType() string
 
-	// TorrentRelativePath returns the relative path within the bucket where a torrent should be stored,
-	// e.g. "v010/minecraft/torrents/<torrenthash>.torrent".
-	TorrentRelativePath(namespace, infoHashV2 string) string
-
 	// NSCLRelativePath returns the relative path within the bucket for latest.json,
-	// e.g. "v010/minecraft/latest.json".
+	// e.g. "v011/minecraft/latest.json".
+	//
+	// This object and its matching `.minisig` are the only per-(protocol, namespace) objects.
+	// Torrents, entry index documents and standalone files are shared across namespaces and
+	// protocol versions and live under SharedAssetsPrefix (see TorrentObjectPath).
 	NSCLRelativePath(namespace string) string
+
+	// SideObjects returns the content-addressed objects this protocol version publishes next to
+	// the manifest. The publisher uploads every one of them BEFORE latest.json, so a client that
+	// reads the new manifest can always resolve the pointers it contains. v0.10 has none.
+	SideObjects(ctx *BuildContext) ([]SideObject, error)
 
 	// BuildNSCL renders the bucket-specific `latest.json` bytes for this protocol version.
 	BuildNSCL(ctx *BuildContext, bucketOpts BucketDeliveryOptions) ([]byte, error)

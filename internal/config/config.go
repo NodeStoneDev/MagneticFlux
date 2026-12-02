@@ -79,7 +79,7 @@ type StorageConfig struct {
 }
 
 type ProtocolsConfig struct {
-	Enabled []string `json:"enabled"` // e.g. ["v010"]
+	Enabled []string `json:"enabled"` // e.g. ["v011"] or ["v010", "v011"]
 }
 
 type MojangConfig struct {
@@ -203,7 +203,7 @@ func DefaultConfig() *Config {
 			StateFile: "./data/state.json",
 		},
 		Protocols: ProtocolsConfig{
-			Enabled: []string{"v010"},
+			Enabled: []string{"v011"},
 		},
 		Mojang: MojangConfig{
 			ManifestURL:    "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json",
@@ -319,11 +319,13 @@ func (c *Config) Validate() error {
 
 	// --- protocols ---
 	if len(c.Protocols.Enabled) == 0 {
-		c.Protocols.Enabled = []string{"v010"}
+		c.Protocols.Enabled = []string{"v011"}
 	}
 	for _, p := range c.Protocols.Enabled {
-		if strings.TrimSpace(p) != "v010" {
-			return fmt.Errorf("protocols.enabled contains unsupported protocol %q (only \"v010\" is implemented)", p)
+		switch strings.TrimSpace(p) {
+		case "v010", "v011":
+		default:
+			return fmt.Errorf("protocols.enabled contains unsupported protocol %q (implemented: \"v010\", \"v011\")", p)
 		}
 	}
 

@@ -62,15 +62,22 @@ func NewBucketPublishers(buckets []config.BucketConfig) ([]*BucketPublisher, err
 	return out, nil
 }
 
-// PublishAll publishes the build context across all enabled protocol versions (e.g. /v010)
+// PublishAll publishes the build context across all enabled protocol versions (e.g. /v010, /v011)
 // and all enabled buckets.
 //
 // Crucial NCP requirement:
 //  1. Each bucket has its own `PublicBaseURL` (and optional custom trackers / inline settings),
 //     so `latest.json` is rendered uniquely per (bucket, protocolVersion).
 //  2. Each bucket's unique `latest.json` is signed independently with Minisign (`latest.json.minisig`).
-//  3. Within each bucket, `.torrent` files are written/uploaded BEFORE `latest.json` and `latest.json.minisig`
-//     so clients never encounter a 404 when fetching a newly announced torrent.
+//  3. Within each bucket, `.torrent` files AND the content-addressed shared objects (torrents, the
+//     v0.11 `nsci` entry index document, externalised standalone files) are written/uploaded
+//     BEFORE `latest.json` and `latest.json.minisig`, so clients never encounter a 404 for
+//     anything the new manifest points at.
+//
+// Everything except `latest.json` and its signature is shared across protocol versions and
+// namespaces: a torrent is stored once under `assets/torrents/` and referenced by every manifest
+// that packs the same files, so adding a namespace or a second protocol version does not duplicate
+// hundreds of megabytes of torrents.
 //
 // Publication is all-or-nothing: the caller keeps the revision marked as pending until this
 // returns nil, and retries it on the next cycle. Bucket uploads are idempotent, so retrying a
@@ -112,26 +119,60 @@ func publishBucket(
 		InlineTorrent: bp.Config.InlineTorrent,
 	}
 
+	// Step 1: Upload / write all active .torrent files to the shared `assets/torrents/` directory.
+	// This happens once per bucket rather than once per protocol version: the key is the infohash,
+	// which does not mention the namespace or the protocol, so every version announces the same
+	// object.
+	// The bytes are always uploaded rather than skipped on an `Exists` check: `announce`,
+	// `ns-mirrors`, `url-list` and `creation date` live outside the info dictionary, so a torrent
+	// can keep its infohash while its bytes change, and an object left in the bucket would
+	// silently keep advertising the old trackers.
+	for _, mt := range buildCtx.MajorTorrents {
+		relTorrentPath := protocol.TorrentObjectPath(mt.InfoHashV2)
+		if err := bp.Storage.PutObject(ctx, relTorrentPath, mt.TorrentBytes, "application/x-bittorrent"); err != nil {
+			return fmt.Errorf("bucket %q put torrent %s: %w", bp.Config.Name, relTorrentPath, err)
+		}
+	}
+
 	for _, vb := range builders {
-		// Step 1: Upload / write all active .torrent files to `/<version>/<namespace>/torrents/<hash>.torrent`.
-		// The bytes are always uploaded rather than skipped on an `Exists` check: `announce`,
-		// `ns-mirrors`, `url-list` and `creation date` live outside the info dictionary, so a
-		// torrent can keep its infohash while its bytes change, and an object left in the bucket
-		// would silently keep advertising the old trackers.
-		for _, mt := range buildCtx.MajorTorrents {
-			relTorrentPath := vb.TorrentRelativePath(buildCtx.Namespace, mt.InfoHashV2)
-			if err := bp.Storage.PutObject(ctx, relTorrentPath, mt.TorrentBytes, "application/x-bittorrent"); err != nil {
-				return fmt.Errorf("bucket %q (%s) put torrent %s: %w", bp.Config.Name, vb.VersionDir(), relTorrentPath, err)
+		// Step 2: Publish the content-addressed objects this protocol version depends on (for
+		// v0.11 the externalised `nsci` entry index document and the standalone files). They must
+		// be readable in the bucket before the manifest that points at them, otherwise a client
+		// that reads the new revision resolves the `nsci` pointer to a 404 and falls back to
+		// direct HTTPS for every single entry in it.
+		sideObjects, err := vb.SideObjects(buildCtx)
+		if err != nil {
+			return fmt.Errorf("bucket %q (%s) build side objects: %w", bp.Config.Name, vb.VersionDir(), err)
+		}
+		for _, so := range sideObjects {
+			if so.RelativePath == "" || len(so.Content) == 0 {
+				return fmt.Errorf("bucket %q (%s) produced an empty side object", bp.Config.Name, vb.VersionDir())
+			}
+			// A side object is named after the hash of its own bytes, so if it is already in the
+			// bucket it is already correct; re-uploading it every revision would be pure waste.
+			exists, existsErr := bp.Storage.Exists(ctx, so.RelativePath)
+			if existsErr != nil {
+				return fmt.Errorf("bucket %q (%s) stat side object %s: %w", bp.Config.Name, vb.VersionDir(), so.RelativePath, existsErr)
+			}
+			if exists {
+				continue
+			}
+			contentType := so.ContentType
+			if contentType == "" {
+				contentType = "application/octet-stream"
+			}
+			if err := bp.Storage.PutObject(ctx, so.RelativePath, so.Content, contentType); err != nil {
+				return fmt.Errorf("bucket %q (%s) put side object %s: %w", bp.Config.Name, vb.VersionDir(), so.RelativePath, err)
 			}
 		}
 
-		// Step 2: Render bucket-specific latest.json for this protocol version
+		// Step 3: Render bucket-specific latest.json for this protocol version
 		nsclBytes, err := vb.BuildNSCL(buildCtx, bucketOpts)
 		if err != nil {
 			return fmt.Errorf("bucket %q (%s) build nscl: %w", bp.Config.Name, vb.VersionDir(), err)
 		}
 
-		// Step 3: Sign this bucket's specific latest.json with Minisign
+		// Step 4: Sign this bucket's specific latest.json with Minisign
 		untrustedComment := fmt.Sprintf("signature from %s for bucket %s (%s)", buildCtx.GeneratedBy, bp.Config.Name, vb.FileType())
 		trustedComment := fmt.Sprintf(
 			"namespace:%s revision:%d date:%s protocol:%s bucket:%s",
@@ -146,7 +187,7 @@ func publishBucket(
 			return fmt.Errorf("bucket %q (%s) sign nscl: %w", bp.Config.Name, vb.VersionDir(), err)
 		}
 
-		// Step 4: Publish latest.json and latest.json.minisig. The manifest goes first because a
+		// Step 5: Publish latest.json and latest.json.minisig. The manifest goes first because a
 		// client that reads the new manifest before the signature arrives can retry, whereas a
 		// signature that never arrives at all is a permanent break.
 		nsclRelPath := vb.NSCLRelativePath(buildCtx.Namespace)
@@ -161,8 +202,11 @@ func publishBucket(
 		// Confirm the pair is readable before the watermark advances: a manifest without a
 		// signature is exactly the state this provider must never record as published.
 		ok, err := bp.Storage.Exists(ctx, minisigRelPath)
-		if err != nil || !ok {
-			return fmt.Errorf("bucket %q (%s) signature %s is not readable after upload (err=%w, exists=%v)", bp.Config.Name, vb.VersionDir(), minisigRelPath, err, ok)
+		if err != nil {
+			return fmt.Errorf("bucket %q (%s) stat signature %s after upload: %w", bp.Config.Name, vb.VersionDir(), minisigRelPath, err)
+		}
+		if !ok {
+			return fmt.Errorf("bucket %q (%s) signature %s is not readable after upload", bp.Config.Name, vb.VersionDir(), minisigRelPath)
 		}
 	}
 	return nil
