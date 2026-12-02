@@ -262,7 +262,7 @@ go build -o magneticflux ./cmd/provider
 | `make vuln` | `govulncheck`（需自行安装） |
 | `make docker` | 带 `VERSION` 构建镜像 |
 
-CI（`.github/workflows/ci.yml`）在每次 push 与 PR 上跑四组任务：`test`（格式、vet、`-race` 测试、覆盖率）、`fuzz`（`FuzzEncodeBencodeRoundTrip` 与 `FuzzNormalizeURLDoesNotPanic` 各 20 秒）、`lint`（golangci-lint + govulncheck）、`docker`（真实构建镜像）。推送 `v*` 标签时 `.github/workflows/release.yml` 会先跑测试，再发布**源码归档** `magneticflux-<版本>-src.tar.gz`（`git archive` 打的 tags 快照，不含任何预编译二进制）与 `SHA256SUMS`。本项目是服务端，二进制由使用方自行 `go build` 或 `docker build` 产生，发布页不提供平台归档——这样也就不必替别人构建的二进制承担标准库版本与签名的责任。
+CI（`.github/workflows/ci.yml`）在每次 push 与 PR 上跑四组任务：`test`（格式、vet、`-race` 测试、覆盖率）、`fuzz`（`FuzzEncodeBencodeRoundTrip` 与 `FuzzNormalizeURLDoesNotPanic` 各 20 秒）、`lint`（golangci-lint + govulncheck）、`docker`（真实构建镜像）。推送 `v*` 标签时 `.github/workflows/release.yml` 会先在**打标签的那棵树**上跑一遍完整测试，再用 `gh release create --generate-notes --verify-tag` 创建 release。工作流本身不上传任何附件：GitHub 给每个 release 自动附加 `Source code (zip)` 与 `Source code (tar.gz)`，那正是 `git archive` 会打出的同一棵树，自己再传一份只会得到同一份内容的重复文件。本项目是服务端，二进制由使用方自行 `go build` 或 `docker build` 产生，发布页因此不提供平台归档——这样也就不必替别人构建的二进制承担标准库版本与签名的责任。
 
 本地 fuzz 时若 `%TEMP%` 不可写，把 `TMP`/`TEMP`/`GOFUZZCACHE` 指到工作区内即可，例如：
 

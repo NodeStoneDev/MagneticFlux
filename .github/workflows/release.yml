@@ -3,6 +3,10 @@ name: release
 # MagneticFlux is a server: it ships source, not prebuilt binaries. Building binaries for every
 # platform here would mean the project is also on the hook for the stdlib versions baked into them,
 # for signing them, and for whatever runs them. Operators build from source or from the Dockerfile.
+#
+# This workflow therefore uploads NOTHING. GitHub already attaches `Source code (zip)` and
+# `Source code (tar.gz)` to every release, generated from the tag; building a third archive with
+# `git archive` only produced a duplicate of the same tree under a slightly different name.
 on:
   push:
     tags:
@@ -12,38 +16,31 @@ permissions:
   contents: write
 
 jobs:
-  source:
+  release:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
       - uses: actions/setup-go@v5
         with:
           go-version: stable
           check-latest: true
+      # The tag is what operators pin to, so the tagged tree is tested here rather than trusted
+      # because CI was green on some earlier commit on main.
       - name: Test the tagged tree before publishing
         run: go test -count=1 ./...
-      - name: Build the source archive
-        run: |
-          set -euo pipefail
-          tag="${GITHUB_REF_NAME}"
-          name="magneticflux-${tag#v}-src"
-          mkdir -p dist
-          git archive --format=tar.gz --prefix="${name}/" -o "dist/${name}.tar.gz" "$tag"
-          ( cd dist && sha256sum "${name}.tar.gz" > SHA256SUMS )
-          cat dist/SHA256SUMS
-      - name: Publish the release
+      - name: Create the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
+          # Idempotent: re-running the workflow for a tag that already has a release leaves it alone
+          # instead of failing on "release already exists".
           if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" dist/* --clobber
-          else
-            gh release create "$tag" dist/* \
-              --title "MagneticFlux ${tag}" \
-              --generate-notes \
-              --verify-tag
+            echo "release $tag already exists; nothing to do"
+            exit 0
           fi
+          gh release create "$tag" \
+            --title "MagneticFlux ${tag}" \
+            --generate-notes \
+            --verify-tag

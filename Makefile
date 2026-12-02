@@ -51,11 +51,9 @@ vuln:
 docker:
 	docker build --build-arg GO_VERSION=$(GO_VERSION) --build-arg VERSION=$(VERSION) -t magneticflux:$(VERSION) .
 
-# The same artifact the release workflow publishes: a git archive of the tagged tree, source only.
-srcdist:
-	mkdir -p dist
-	git archive --format=tar.gz --prefix=magneticflux-$(VERSION)/ -o dist/magneticflux-$(VERSION)-src.tar.gz HEAD
-	cd dist && sha256sum magneticflux-$(VERSION)-src.tar.gz > SHA256SUMS
+# There is deliberately no `srcdist` target. GitHub already attaches `Source code (zip)` and
+# `Source code (tar.gz)` to every release, generated from the tag itself, so a `git archive` here
+# only reproduced the same tree under a different name and then had to be checksummed by hand.
 
 # Generates a signing keypair into ./data/keys. Refuses to overwrite an existing key.
 keys:
