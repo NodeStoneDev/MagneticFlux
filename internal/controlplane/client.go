@@ -42,6 +42,15 @@ func IsCode(err error, code string) bool {
 	return errors.As(err, &apiErr) && apiErr.Code == code
 }
 
+// IsAuthError reports whether err is a Worker API error caused by a missing/revoked token or a
+// permission mismatch. The provider reacts to these by trying one bootstrap refresh; if the
+// refresh is rejected too, managed credentials and configuration are cleared and the provider
+// stops instead of continuing with stale credentials.
+func IsAuthError(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && (apiErr.StatusCode == http.StatusUnauthorized || apiErr.StatusCode == http.StatusForbidden)
+}
+
 // NewClient creates a Worker API client. baseURL is an origin such as https://flux.nodest.one.
 func NewClient(baseURL, token string, timeout time.Duration) (*Client, error) {
 	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
@@ -122,6 +131,44 @@ func (c *Client) do(ctx context.Context, method, path string, in, out any) error
 		return fmt.Errorf("decode worker response %s %s: %w", method, path, err)
 	}
 	return nil
+}
+
+// BootstrapCredentials is one bucket's S3/R2 connection data and credentials, decrypted by the
+// Worker for the authenticated machine.
+type BootstrapCredentials struct {
+	Endpoint       string `json:"endpoint"`
+	Region         string `json:"region"`
+	Bucket         string `json:"bucket"`
+	Prefix         string `json:"prefix"`
+	ForcePathStyle bool   `json:"force_path_style"`
+	AccessKey      string `json:"access_key"`
+	SecretKey      string `json:"secret_key"`
+}
+
+// BootstrapResponse is the token-only provisioning payload. Config is the stored provider
+// configuration (without S3 keys); Credentials carries the S3 secrets registered by the
+// operator. Both are returned only to an authenticated, enabled machine token and must never be
+// logged or persisted by the provider.
+type BootstrapResponse struct {
+	Name                string                          `json:"name"`
+	GeneratedBy         string                          `json:"generatedBy"`
+	Namespace           string                          `json:"namespace"`
+	Buckets             []string                        `json:"buckets"`
+	ConfigVersion       int64                           `json:"configVersion"`
+	StateVersion        string                          `json:"stateVersion"`
+	RefreshAfterSeconds int                             `json:"refreshAfterSeconds"`
+	Config              json.RawMessage                 `json:"config"`
+	Credentials         map[string]BootstrapCredentials `json:"credentials"`
+}
+
+// Bootstrap fetches the machine's full provider configuration and S3 credentials. This endpoint
+// is only available with a valid machine bearer token; revoked tokens get 401.
+func (c *Client) Bootstrap(ctx context.Context) (*BootstrapResponse, error) {
+	var out BootstrapResponse
+	if err := c.do(ctx, http.MethodGet, "/v1/provider/bootstrap", nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
 }
 
 // AcquireRequest asks for the namespace's build lease and the next revision.

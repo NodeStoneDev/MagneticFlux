@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/NodeStoneDev/magneticflux/internal/config"
+	"github.com/NodeStoneDev/magneticflux/internal/controlplane"
 	"github.com/NodeStoneDev/magneticflux/internal/preflight"
 	"github.com/NodeStoneDev/magneticflux/internal/protocol"
 	"github.com/NodeStoneDev/magneticflux/internal/service"
@@ -38,6 +40,7 @@ func main() {
 		keygenOut    = flag.String("keygen", "", "Generate a new Minisign keypair at the specified private key path and exit")
 		keygenForce  = flag.Bool("keygen-force", false, "Allow -keygen to overwrite an existing keypair (destroys the old private key)")
 		keyCheck     = flag.Bool("keycheck", false, "Print the signing key fingerprint and verify it matches the key pinned in the state file, then exit")
+		managed      = flag.Bool("managed", false, "Force token-only managed mode: fetch full config and S3 credentials from the control plane (requires MAGNETICFLUX_TOKEN)")
 	)
 	flag.Parse()
 
@@ -67,6 +70,28 @@ func main() {
 		fmt.Printf("Key ID:                         %s\n", kp.KeyIDString())
 		fmt.Printf("Fingerprint:                    %s\n", kp.Fingerprint())
 		fmt.Printf("Public Key String (for client provider.minisign_keys):\n%s\n", kp.PublicKeyString())
+		return
+	}
+
+	configExplicit := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "config" {
+			configExplicit = true
+		}
+	})
+	useManaged := *managed || os.Getenv("MAGNETICFLUX_MANAGED") == "1"
+	if !useManaged && !configExplicit {
+		// Token-only deployments intentionally have no config file. Auto-enter managed mode
+		// only for the default config path with a token present, so an explicitly typed wrong
+		// -config path (or a missing token) still produces the legacy hard error.
+		if _, statErr := os.Stat(*configPath); errors.Is(statErr, os.ErrNotExist) && os.Getenv("MAGNETICFLUX_TOKEN") != "" {
+			useManaged = true
+		}
+	}
+	if useManaged {
+		if err := runManaged(*once, *forcePublish, *keyCheck); err != nil {
+			log.Fatalf("[Managed] %v", err)
+		}
 		return
 	}
 
@@ -250,6 +275,257 @@ func main() {
 			}
 		}
 	}
+}
+
+const (
+	managedTokenEnv        = "MAGNETICFLUX_TOKEN"
+	managedControlPlaneEnv = "MAGNETICFLUX_CONTROL_PLANE_URL"
+	defaultControlPlaneURL = "https://flux.nodest.one"
+)
+
+// runManaged implements token-only mode. The provider starts with no local config file and no
+// S3 environment variables: it fetches the full config and credentials from the authenticated
+// Worker bootstrap endpoint, keeps them only in memory, and refreshes them daily. If any
+// bootstrap or refresh fails, the manager clears config/credentials and this function returns an
+// error so the process stops; no stale config or credentials are used to keep packing.
+func runManaged(once, forcePublish, keyCheck bool) error {
+	token := os.Getenv(managedTokenEnv)
+	if token == "" {
+		return fmt.Errorf("%s is not set: token-only managed mode needs a machine bearer token (or use -config for legacy local config mode)", managedTokenEnv)
+	}
+	controlURL := strings.TrimSpace(os.Getenv(managedControlPlaneEnv))
+	if controlURL == "" {
+		controlURL = defaultControlPlaneURL
+	}
+	client, err := controlplane.NewClient(controlURL, token, config.DefaultControlPlaneRequestTimeout)
+	if err != nil {
+		return err
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if keyCheck {
+		resp, err := client.Bootstrap(ctx)
+		if err != nil {
+			return fmt.Errorf("bootstrap for keycheck failed: %w", err)
+		}
+		cfg, err := service.BuildManagedConfig(resp, controlURL, managedTokenEnv)
+		if err != nil {
+			return err
+		}
+		pub, err := signer.ParsePublicKey(cfg.ControlPlane.PublicKey)
+		if err != nil {
+			return fmt.Errorf("parse public key from managed config: %w", err)
+		}
+		fmt.Printf("key source:  control plane %s (managed bootstrap; private key is held by the Worker)\n", controlURL)
+		fmt.Printf("key id:      %s\n", pub.KeyIDString())
+		fmt.Printf("fingerprint: %s\n", pub.Fingerprint())
+		fmt.Printf("public key:  %s\n", pub.PublicKeyString())
+
+		store, err := state.LoadStore(cfg.Storage.StateFile)
+		if err != nil {
+			return fmt.Errorf("load state %s: %w", cfg.Storage.StateFile, err)
+		}
+		pinned := store.PinnedSigningKey()
+		if pinned == "" {
+			fmt.Printf("state:       no key pinned yet (%s); the first successful publish pins this key\n", cfg.Storage.StateFile)
+			return nil
+		}
+		if pinned != pub.PublicKeyString() {
+			return fmt.Errorf("state pinned %s, but managed config now serves %s", pinned, pub.PublicKeyString())
+		}
+		fmt.Printf("state:       matches the pinned key\n")
+		return nil
+	}
+
+	mgr := service.NewManagedManager(client, controlURL)
+	if err := mgr.Bootstrap(ctx); err != nil {
+		return err
+	}
+	cfg := mgr.Config()
+	if cfg == nil {
+		mgr.Clear()
+		return errors.New("managed bootstrap produced no configuration")
+	}
+	if err := preflight.Verify(requiredWritablePaths(cfg)); err != nil {
+		mgr.Clear()
+		return fmt.Errorf("insufficient filesystem permissions:\n%v", err)
+	}
+
+	if once {
+		svc := mgr.Service()
+		if svc == nil {
+			mgr.Clear()
+			return errors.New("managed provider has no service")
+		}
+		_, rev, err := svc.SyncOnce(ctx, forcePublish)
+		if err != nil {
+			mgr.Clear()
+			return fmt.Errorf("SyncOnce failed: %w", err)
+		}
+		log.Printf("[Main] Single sync cycle complete (revision=%d).", rev)
+		mgr.Clear()
+		return nil
+	}
+
+	log.Printf("[Main] Initialized MagneticFlux %s in managed mode (worker=%s, namespace=%s, piece_length=%d, protocols=%v)",
+		version, cfg.Server.WorkerID, cfg.Server.Namespace, cfg.Packer.PieceLength, cfg.Protocols.Enabled)
+	log.Printf("[Main] Minisign Public Key: %s", mgr.Service().PublicKeyString())
+
+	httpSrv, err := startManagedHTTPServer(cfg.Server, mgr)
+	if err != nil {
+		mgr.Clear()
+		return err
+	}
+	defer shutdownHTTPServer(httpSrv)
+	// Do not keep an extra live reference to the credential-bearing config in main.
+	cfg = nil
+
+	handleSyncError := func(err error, force bool) error {
+		if err == nil {
+			return nil
+		}
+		if force {
+			log.Printf("[Main] Initial sync error: %v", err)
+		} else {
+			log.Printf("[Main] Periodic sync error: %v", err)
+		}
+		if !service.NeedsCredentialRefresh(err) {
+			return nil
+		}
+		log.Printf("[Main] Sync was rejected by the control plane or object storage; refreshing managed credentials")
+		if _, rerr := mgr.Refresh(ctx); rerr != nil {
+			mgr.Clear()
+			return rerr
+		}
+		return nil
+	}
+
+	if svc := mgr.Service(); svc != nil {
+		if _, _, err := svc.SyncOnce(ctx, forcePublish); err != nil {
+			if rerr := handleSyncError(err, true); rerr != nil {
+				return rerr
+			}
+		}
+	}
+
+	for {
+		wait := mgr.PollInterval()
+		if next := time.Until(mgr.NextRefresh()); next < wait {
+			wait = next
+		}
+		if wait < 0 {
+			wait = 0
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			log.Printf("[Main] Shutting down...")
+			mgr.Clear()
+			return nil
+		case <-timer.C:
+		}
+
+		if !time.Now().Before(mgr.NextRefresh()) {
+			if _, err := mgr.Refresh(ctx); err != nil {
+				mgr.Clear()
+				return err
+			}
+		}
+		svc := mgr.Service()
+		if svc == nil {
+			mgr.Clear()
+			return errors.New("managed provider lost its configuration")
+		}
+		if _, _, err := svc.SyncOnce(ctx, false); err != nil {
+			if rerr := handleSyncError(err, false); rerr != nil {
+				return rerr
+			}
+		}
+	}
+}
+
+func startManagedHTTPServer(serverCfg config.ServerConfig, mgr *service.ManagedManager) (*http.Server, error) {
+	addr := strings.TrimSpace(serverCfg.HTTPListen)
+	if addr == "" {
+		return nil, nil
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		svc := mgr.Service()
+		w.Header().Set("Content-Type", "application/json")
+		if svc == nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":               "stopped",
+				"publish_pending":      false,
+				"last_publish_error":   "managed configuration cleared",
+				"published_revision":   0,
+				"revision":             0,
+				"last_publish_attempt": "",
+			})
+			return
+		}
+		snap := svc.Health()
+		status := http.StatusOK
+		statusText := "ok"
+		if snap.PublishPending || snap.LastPublishError != "" {
+			status = http.StatusServiceUnavailable
+			statusText = "degraded"
+		}
+		payload := struct {
+			Status             string `json:"status"`
+			Revision           int64  `json:"revision"`
+			PublishedRevision  int64  `json:"published_revision"`
+			PublishPending     bool   `json:"publish_pending"`
+			LastPublishAttempt string `json:"last_publish_attempt,omitempty"`
+			LastPublishError   string `json:"last_publish_error,omitempty"`
+		}{
+			Status:             statusText,
+			Revision:           snap.Revision,
+			PublishedRevision:  snap.PublishedRevision,
+			PublishPending:     snap.PublishPending,
+			LastPublishAttempt: snap.LastPublishAttempt,
+			LastPublishError:   snap.LastPublishError,
+		}
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(payload)
+	})
+
+	serveDir := strings.TrimSpace(serverCfg.HTTPServeDir)
+	if serveDir != "" {
+		if err := os.MkdirAll(serveDir, 0o755); err != nil {
+			return nil, fmt.Errorf("create HTTP serve dir %s: %w", serveDir, err)
+		}
+		mux.Handle("/", withCORSAndMIME(http.FileServer(http.Dir(serveDir))))
+	}
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	go func() {
+		if serveDir != "" {
+			log.Printf("[HTTP] Serving HTTP delivery directory %s on %s", serveDir, addr)
+		} else {
+			log.Printf("[HTTP] Serving /healthz only on %s (http_serve_dir is empty)", addr)
+		}
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Printf("[HTTP] Server error: %v", err)
+		}
+	}()
+	return srv, nil
+}
+
+func shutdownHTTPServer(srv *http.Server) {
+	if srv == nil {
+		return
+	}
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = srv.Shutdown(shutdownCtx)
 }
 
 // requiredWritablePaths lists every directory the provider creates or writes during a run.

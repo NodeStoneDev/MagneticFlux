@@ -302,18 +302,30 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read config %q: %w", path, err)
 	}
+	cfg, err := DecodeJSON(raw, path)
+	if err != nil {
+		return nil, err
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("config %q: %w", path, err)
+	}
+	return cfg, nil
+}
+
+// DecodeJSON parses a JSON configuration into the built-in defaults and normalises nothing.
+// Callers that must merge values before validation (the Worker-managed bootstrap flow fills in
+// S3 credentials and safety-relevant identity fields) use DecodeJSON followed by Validate.
+// Unknown keys and trailing data are still rejected exactly as in Load.
+func DecodeJSON(raw []byte, source string) (*Config, error) {
 	cfg := DefaultConfig()
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(cfg); err != nil {
-		return nil, fmt.Errorf("parse config %q: %w", path, err)
+		return nil, fmt.Errorf("parse config %q: %w", source, err)
 	}
 	var trailing any
 	if err := dec.Decode(&trailing); err != io.EOF {
-		return nil, fmt.Errorf("parse config %q: unexpected trailing data after the top-level object", path)
-	}
-	if err := cfg.Validate(); err != nil {
-		return nil, fmt.Errorf("config %q: %w", path, err)
+		return nil, fmt.Errorf("parse config %q: unexpected trailing data after the top-level object", source)
 	}
 	return cfg, nil
 }
