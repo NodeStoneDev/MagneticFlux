@@ -497,10 +497,12 @@ func (s *ProviderService) validateSignResponse(acq *controlplane.AcquireResponse
 		if _, duplicate := out[key]; duplicate {
 			return nil, fmt.Errorf("Worker returned duplicate signature for %q/%q", sig.Bucket, sig.Protocol)
 		}
-		raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(sig.Minisig))
-		if err != nil {
-			return nil, fmt.Errorf("decode minisig for %q/%q: %w", sig.Bucket, sig.Protocol, err)
+		// The Worker returns the complete 4-line .minisig file content as a string
+		// (matching its documented sign response), not a base64-encoded blob.
+		if strings.TrimSpace(sig.Minisig) == "" {
+			return nil, fmt.Errorf("empty minisig for %q/%q", sig.Bucket, sig.Protocol)
 		}
+		raw := []byte(sig.Minisig)
 		if err := verifyManifestSignature(s.publicKey, m, raw); err != nil {
 			return nil, fmt.Errorf("verify signature for %q/%q: %w", sig.Bucket, sig.Protocol, err)
 		}

@@ -319,7 +319,7 @@ func (w *fakeWorker) serveHTTP(wr http.ResponseWriter, r *http.Request) {
 			signatures = append(signatures, controlplane.Signature{
 				Bucket:   item.Bucket,
 				Protocol: item.Protocol,
-				Minisig:  base64.StdEncoding.EncodeToString(rawSig),
+				Minisig:  string(rawSig),
 			})
 		}
 		writeWorkerJSON(wr, http.StatusOK, map[string]any{
