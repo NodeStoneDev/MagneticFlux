@@ -185,7 +185,7 @@ type PackerConfig struct {
 
 type MinisignConfig struct {
 	PrivateKeyPath string `json:"private_key_path"`
-	AutoGenerate   bool   `json:"auto_generate"`        // Automatically generate a keypair on first startup if private_key_path does not exist
+	AutoGenerate   bool   `json:"auto_generate"` // Automatically generate a keypair on first startup if private_key_path does not exist
 }
 
 type BucketConfig struct {
