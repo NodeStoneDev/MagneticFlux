@@ -1,0 +1,92 @@
+{
+  "server": {
+    "worker_id": "ncs-magneticflux-worker-cn-s4",
+    "namespace": "minecraft",
+    "poll_interval": "10m",
+    "http_listen": ":8080",
+    "http_serve_dir": ""
+  },
+  "storage": {
+    "cache_dir": "./data/cache",
+    "state_file": "./data/state.json"
+  },
+  "protocols": {
+    "enabled": [
+      "v010",
+      "v011"
+    ]
+  },
+  "mojang": {
+    "manifest_url": "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json",
+    "assets_base_url": "https://resources.download.minecraft.net",
+    "concurrency": 8,
+    "request_timeout": "60s",
+    "max_attempts": 5,
+    "stall_timeout": "60s",
+    "max_files_per_version": 0,
+    "whitelist": {
+      "allow_types": [
+        "release"
+      ],
+      "major_versions": [],
+      "exact_versions": [],
+      "max_major_groups": 0,
+      "max_versions_per_major": 0
+    }
+  },
+  "packer": {
+    "piece_length": 65536,
+    "created_by": "ncs-magneticflux-worker-cn-s4",
+    "ns_schemes": [
+      "https://"
+    ],
+    "ns_mirrors": {
+      "libraries.minecraft.net": [
+        "https://bmclapi2.bangbang93.com/maven"
+      ],
+      "piston-data.mojang.com": [
+        "https://bmclapi2.bangbang93.com"
+      ],
+      "piston-meta.mojang.com": [
+        "https://bmclapi2.bangbang93.com"
+      ],
+      "resources.download.minecraft.net": [
+        "https://bmclapi2.bangbang93.com/assets"
+      ]
+    },
+    "trackers": [
+      "http://tracker.23794.top:6969/announce",
+      "http://211.75.210.221:6969/announce",
+      "http://211.75.210.221:6969/announce",
+      "http://207.241.226.111:6969/announce",
+      "http://tracker.opentrackr.org:1337/announce"
+    ],
+    "webseed_urls": []
+  },
+  "minisign": {
+    "auto_generate": false
+  },
+  "control_plane": {
+    "enabled": true,
+    "url": "https://flux.nodest.one",
+    "token_env": "MAGNETICFLUX_TOKEN",
+    "public_key": "RWSDsxUzF3dwx5sVM6sxlIE1S2HzTJtaOtEOSKQiX6ArWc7u3hcDcaTk",
+    "request_timeout": "30s"
+  },
+  "buckets": [
+    {
+      "name": "asxz-r2",
+      "type": "s3",
+      "enabled": true,
+      "endpoint": "https://7ad7a4c55a58d04e6350c50aff8fb425.r2.cloudflarestorage.com",
+      "region": "auto",
+      "bucket": "ncs",
+      "prefix": "",
+      "access_key_env": "S3_ACCESS_KEY",
+      "secret_key_env": "S3_SECRET_KEY",
+      "force_path_style": true,
+      "public_base_url": "https://compass.nodest.one",
+      "inline_torrent": false
+    }
+  ]
+}

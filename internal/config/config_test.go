@@ -2,10 +2,14 @@ package config
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/NodeStoneDev/magneticflux/internal/signer"
 )
 
 // writeConfig writes raw JSON into a temporary file and returns its path.
@@ -45,6 +49,26 @@ func TestLoadExampleConfig(t *testing.T) {
 	}
 	if cfg.Mojang.Whitelist.MaxVersionsPerMajor != 0 {
 		t.Fatalf("max_versions_per_major = %d, want 0 (every matching version of the major group)", cfg.Mojang.Whitelist.MaxVersionsPerMajor)
+	}
+}
+
+func TestLoadControlPlaneExampleConfig(t *testing.T) {
+	t.Setenv("MAGNETICFLUX_TOKEN", "test-token")
+	t.Setenv("S3_ACCESS_KEY", "test-access")
+	t.Setenv("S3_SECRET_KEY", "test-secret")
+	path := filepath.Join("..", "..", "configs", "config.controlplane.example.json")
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("configs/config.controlplane.example.json does not load: %v", err)
+	}
+	if !cfg.ControlPlaneEnabled() {
+		t.Fatal("control-plane example did not enable control_plane")
+	}
+	if got := cfg.ControlPlane.ParsedRequestTimeout(); got != 30*time.Second {
+		t.Fatalf("request timeout = %s, want 30s", got)
+	}
+	if strings.Join(cfg.Protocols.Enabled, ",") != "v010,v011" {
+		t.Fatalf("protocols = %v, want v010 and v011", cfg.Protocols.Enabled)
 	}
 }
 
@@ -415,4 +439,76 @@ func TestValidateDefaultsRetrySettings(t *testing.T) {
 	if cfg.Mojang.StallTimeout != DefaultStallTimeout {
 		t.Fatalf("stall_timeout = %q, want %q", cfg.Mojang.StallTimeout, DefaultStallTimeout)
 	}
+}
+
+func controlPlaneConfigJSON(t *testing.T, publicKey, url, tokenEnv string, localBucket bool) string {
+	t.Helper()
+	bucket := `{"name":"r2","type":"s3","enabled":true,"public_base_url":"https://compass.nodest.one","bucket":"ncs","endpoint":"https://account.r2.cloudflarestorage.com","region":"auto","access_key":"ak","secret_key":"sk","force_path_style":true}`
+	if localBucket {
+		bucket = `{"name":"local","type":"local","enabled":true,"public_base_url":"https://local.example.com","local_dir":"./out"}`
+	}
+	return fmt.Sprintf(`{
+  "server": {"worker_id":"w1","namespace":"minecraft","poll_interval":"10m","http_listen":":8080","http_serve_dir":""},
+  "storage": {"cache_dir":"./cache","state_file":"./state.json"},
+  "protocols": {"enabled":["v011"]},
+  "mojang": {"whitelist":{"allow_types":["release"],"major_versions":["1.21"]}},
+  "minisign": {"private_key_path":"./keys/minisign.key","auto_generate":false},
+  "control_plane": {"enabled":true,"url":%q,"token_env":%q,"public_key":%q,"request_timeout":"30s"},
+  "buckets": [%s]
+}`, url, tokenEnv, publicKey, bucket)
+}
+
+func TestValidateControlPlaneConfig(t *testing.T) {
+	kp, err := signer.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MF_CP_TOKEN", "token")
+
+	cfg, err := Load(writeConfig(t, controlPlaneConfigJSON(t, kp.PublicKeyString(), "https://flux.nodest.one/", "MF_CP_TOKEN", false)))
+	if err != nil {
+		t.Fatalf("valid control-plane config rejected: %v", err)
+	}
+	if cfg.ControlPlane.URL != "https://flux.nodest.one" {
+		t.Fatalf("control_plane.url = %q, want trailing slash trimmed", cfg.ControlPlane.URL)
+	}
+	if cfg.Server.HTTPServeDir != "" {
+		t.Fatalf("empty http_serve_dir in control-plane mode was rewritten to %q", cfg.Server.HTTPServeDir)
+	}
+
+	t.Run("missing token env value", func(t *testing.T) {
+		path := writeConfig(t, controlPlaneConfigJSON(t, kp.PublicKeyString(), "https://flux.nodest.one", "MF_CP_OTHER_TOKEN", false))
+		_, err := Load(path)
+		if err == nil || !strings.Contains(err.Error(), "MF_CP_OTHER_TOKEN") {
+			t.Fatalf("expected missing token env error, got: %v", err)
+		}
+	})
+	t.Run("URL with path", func(t *testing.T) {
+		path := writeConfig(t, controlPlaneConfigJSON(t, kp.PublicKeyString(), "https://flux.nodest.one/api", "MF_CP_TOKEN", false))
+		_, err := Load(path)
+		if err == nil || !strings.Contains(err.Error(), "origin URL") {
+			t.Fatalf("expected origin URL error, got: %v", err)
+		}
+	})
+	t.Run("missing public key", func(t *testing.T) {
+		path := writeConfig(t, controlPlaneConfigJSON(t, "", "https://flux.nodest.one", "MF_CP_TOKEN", false))
+		_, err := Load(path)
+		if err == nil || !strings.Contains(err.Error(), "control_plane.public_key") {
+			t.Fatalf("expected public key error, got: %v", err)
+		}
+	})
+	t.Run("invalid public key", func(t *testing.T) {
+		path := writeConfig(t, controlPlaneConfigJSON(t, "not-a-key", "https://flux.nodest.one", "MF_CP_TOKEN", false))
+		_, err := Load(path)
+		if err == nil || !strings.Contains(err.Error(), "control_plane.public_key") {
+			t.Fatalf("expected public key error, got: %v", err)
+		}
+	})
+	t.Run("local bucket enabled", func(t *testing.T) {
+		path := writeConfig(t, controlPlaneConfigJSON(t, kp.PublicKeyString(), "https://flux.nodest.one", "MF_CP_TOKEN", true))
+		_, err := Load(path)
+		if err == nil || !strings.Contains(err.Error(), "cannot be enabled in control_plane mode") {
+			t.Fatalf("expected local-bucket rejection, got: %v", err)
+		}
+	})
 }

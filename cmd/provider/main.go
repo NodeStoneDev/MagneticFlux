@@ -85,6 +85,32 @@ func main() {
 	log.Printf("[Main] Loaded configuration from %s", *configPath)
 
 	if *keyCheck {
+		if cfg.ControlPlaneEnabled() {
+			pub, err := signer.ParsePublicKey(cfg.ControlPlane.PublicKey)
+			if err != nil {
+				log.Fatalf("[Keycheck] Failed to parse public key from config: %v", err)
+			}
+			fmt.Printf("key source:  config control_plane.public_key (control-plane mode; private key is held by the Worker)\n")
+			fmt.Printf("key id:      %s\n", pub.KeyIDString())
+			fmt.Printf("fingerprint: %s\n", pub.Fingerprint())
+			fmt.Printf("public key:  %s\n", pub.PublicKeyString())
+
+			store, err := state.LoadStore(cfg.Storage.StateFile)
+			if err != nil {
+				log.Fatalf("[Keycheck] Failed to load state %s: %v", cfg.Storage.StateFile, err)
+			}
+			pinned := store.PinnedSigningKey()
+			if pinned == "" {
+				fmt.Printf("state:       no key pinned yet (%s); the first successful publish pins this key\n", cfg.Storage.StateFile)
+				return
+			}
+			if pinned != pub.PublicKeyString() {
+				fmt.Printf("state:       MISMATCH — state pinned %s\n", pinned)
+				os.Exit(1)
+			}
+			fmt.Printf("state:       matches the pinned key\n")
+			return
+		}
 		kp, err := signer.LoadPrivateKey(cfg.Minisign.PrivateKeyPath, false)
 		if err != nil {
 			log.Fatalf("[Keycheck] Failed to load private key %s: %v", cfg.Minisign.PrivateKeyPath, err)
@@ -138,12 +164,10 @@ func main() {
 		return
 	}
 
-	// Start optional built-in HTTP server for direct output folder HTTP delivery
+	// Start the optional built-in HTTP server. Legacy deployments serve a local delivery folder
+	// from it; control-plane deployments may keep it for /healthz only (http_serve_dir empty).
 	var httpSrv *http.Server
-	if strings.TrimSpace(cfg.Server.HTTPListen) != "" && strings.TrimSpace(cfg.Server.HTTPServeDir) != "" {
-		if err := os.MkdirAll(cfg.Server.HTTPServeDir, 0o755); err != nil {
-			log.Fatalf("Failed to create HTTP serve dir %s: %v", cfg.Server.HTTPServeDir, err)
-		}
+	if strings.TrimSpace(cfg.Server.HTTPListen) != "" {
 		mux := http.NewServeMux()
 		mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 			snap := svc.Health()
@@ -174,8 +198,14 @@ func main() {
 			w.WriteHeader(status)
 			_ = json.NewEncoder(w).Encode(payload)
 		})
-		fs := http.FileServer(http.Dir(cfg.Server.HTTPServeDir))
-		mux.Handle("/", withCORSAndMIME(fs))
+		serveDir := strings.TrimSpace(cfg.Server.HTTPServeDir)
+		if serveDir != "" {
+			if err := os.MkdirAll(serveDir, 0o755); err != nil {
+				log.Fatalf("Failed to create HTTP serve dir %s: %v", serveDir, err)
+			}
+			fs := http.FileServer(http.Dir(serveDir))
+			mux.Handle("/", withCORSAndMIME(fs))
+		}
 
 		httpSrv = &http.Server{
 			Addr:              cfg.Server.HTTPListen,
@@ -183,7 +213,11 @@ func main() {
 			ReadHeaderTimeout: 10 * time.Second,
 		}
 		go func() {
-			log.Printf("[HTTP] Serving HTTP delivery directory %s on %s", cfg.Server.HTTPServeDir, cfg.Server.HTTPListen)
+			if serveDir != "" {
+				log.Printf("[HTTP] Serving HTTP delivery directory %s on %s", serveDir, cfg.Server.HTTPListen)
+			} else {
+				log.Printf("[HTTP] Serving /healthz only on %s (http_serve_dir is empty)", cfg.Server.HTTPListen)
+			}
 			if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 				log.Printf("[HTTP] Server error: %v", err)
 			}
@@ -231,7 +265,7 @@ func requiredWritablePaths(cfg *config.Config) []preflight.Check {
 	// mounts it read-only so a compromised provider cannot rewrite its own identity. Probing that
 	// directory for writability would refuse to start for exactly the setup we recommend, so the
 	// probe is only added when auto_generate means the provider may have to create the key.
-	if cfg.Minisign.AutoGenerate {
+	if !cfg.ControlPlaneEnabled() && cfg.Minisign.AutoGenerate {
 		checks = append(checks, preflight.Check{
 			Purpose: "signing key directory",
 			Path:    filepath.Dir(cfg.Minisign.PrivateKeyPath),

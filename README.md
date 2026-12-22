@@ -25,9 +25,14 @@ A Compass Provider —— 基于 [NodeStone Compass Protocol (NCP)](https://gith
    * **每个桶拥有独立的 `public_base_url`**：服务端为每个桶分别渲染包含该桶专属 `delivery.url` 的 `latest.json`，并分别执行 Ed25519 Minisign 签名生成对应的 `latest.json.minisig`。
    * 严格遵循「先输出/上传 `.torrent` 与内容寻址 side object（`assets/nsci/<sha256>.json`），后写入 `latest.json`，最后写入 `latest.json.minisig`」的发布顺序（签名上传失败会重试三次并回读确认可读）。`.torrent` 是桶级共享的，无论启用几个协议版本都只上传一次；side object 因文件名即内容哈希，桶内已存在则跳过上传，因此两个协议版本算出同一份索引时写的是同一个对象。
    * **已知且被接受的取舍**：`latest.json` 与 `latest.json.minisig` 是两次独立的写入，不是原子操作，因此在写入这对文件之间存在毫秒级窗口，客户端可能读到「新清单 + 旧签名」而被验签拒绝。这个窗口无法用对象存储的两次 PUT 消除；客户端有冷却重试，重试即可恢复，故本项目明确接受该现状，不做内容寻址或多版本指针。若要彻底消除，需要在 CDN 层做原子切换（例如 `latest-<revision>.json` + 单对象指针），属于部署侧决定。
-   * 发布成功后会清理桶内 `assets/torrents/` 下**清单已不再引用**的旧 `.torrent`（NCP 要求服务端退役旧种子）；清理是尽力而为，失败只记 WARNING，不会把已成功的发布判为失败。**内容寻址的外置对象（`assets/nsci/`、`assets/files/`）不参与清理**：它们的名字就是内容哈希，旧对象不可能是「错的对象」，而删掉一个仍被某份旧 `latest.json` 引用的哈希，会让缓存了那个 revision 的客户端取不到索引——代价是几百 KB 存储，换来每一版都可回溯。清理只看当前这份清单的引用，因此退役某个命名空间或协议版本时，它独占的种子会在下一次发布被回收，共享的种子会被保留。
+  * 发布成功后会清理桶内 `assets/torrents/` 下**清单已不再引用**的旧 `.torrent`（NCP 要求服务端退役旧种子）；清理是尽力而为，失败只记 WARNING，不会把已成功的发布判为失败。**内容寻址的外置对象（`assets/nsci/`、`assets/files/`）不参与清理**：它们的名字就是内容哈希，旧对象不可能是「错的对象」，而删掉一个仍被某份旧 `latest.json` 引用的哈希，会让缓存了那个 revision 的客户端取不到索引——代价是几百 KB 存储，换来每一版都可回溯。清理只看当前这份清单的引用，因此退役某个命名空间或协议版本时，它独占的种子会在下一次发布被回收，共享的种子会被保留。
   * 发布是「未完成即重试」语义：每轮开始前先把 `publish_pending` 落盘，只有全部桶都上传成功才清除；因此某个桶失败后，后续轮次会持续重试，而不是永远停在旧清单上。
   * 启动时会回读各桶已经在线上的 `latest.json`：若其 `revision` 大于本地 `state.json` 记录（例如状态文件丢失或从旧备份恢复），会自动采用线上更大的 revision 并安排下一次发布，避免发布比客户端已缓存版本更小的 revision 而被整份拒收；若线上清单属于其它 `namespace`，则直接报错退出。
+6. **Worker 控制平面模式 (`control_plane`)**：
+   * 可选模式。Provider 不再持有签名私钥，也不直接写 `latest.json` / `.minisig`；它只上传内容寻址的不可变对象（`.torrent`、`assets/nsci/*`、`assets/files/*`），清单渲染后交给 Cloudflare Worker 批量签名，最终指针由 Worker 原子写入 R2。
+   * Worker 分配 revision、维护构建锁与心跳（默认 900s 租约），并记录已签名/已发布 revision 与 trigger digest；同一 Mojang 状态已发布时其它节点得到 `already_published`，构建失败或心跳丢失时租约到期后可被接手。
+   * Provider 启动时用 Worker `/v1/status` 对账 revision（只能向上），本地验签 Worker 返回的 Minisign 后调用 `complete`；Worker 确认发布前，provider 的 `publish_pending` 保持为真，`/healthz` 返回 503。
+   * v0.10 / v0.11 仍使用 `latest.json.minisig`；NCP v0.12 草案将签名文件名改为 `latest.json.<revision>.minisig`，由 Worker 按协议版本选择写法。
 
 ---
 
@@ -37,8 +42,10 @@ A Compass Provider —— 基于 [NodeStone Compass Protocol (NCP)](https://gith
 
 ├── cmd/provider/main.go            # CLI 入口、定时轮询守护进程与内置 HTTP Delivery 服务
 ├── configs/config.example.json     # 完整配置文件模板
+├── configs/config.controlplane.example.json # Worker 控制平面模式配置模板（仅 S3/R2 桶）
 ├── internal/
 │   ├── config/                     # 配置结构体加载与校验
+│   ├── controlplane/               # Worker HTTP 客户端（锁/心跳/签名/完成/状态）
 │   ├── mojang/                     # Mojang 轮询、白名单过滤、依赖解析与并发缓存下载引擎
 │   ├── norm/                       # RFC 3986 URL 规范化与 NSFID (url:<Base64> / sha256:<Hex>) 编码
 │   ├── packer/                     # BitTorrent v2 (BEP-52) Merkle 树、Bencode 与种子构建器
@@ -52,7 +59,8 @@ A Compass Provider —— 基于 [NodeStone Compass Protocol (NCP)](https://gith
 │   ├── signer/                     # 纯 Go Minisign 密钥生成、签名与验签实现
 │   └── state/                      # 本地持久化状态与文件 Merkle 缓存管理
 ├── Dockerfile                      # 多阶段构建 Docker 镜像
-└── docker-compose.yml              # Docker Compose 一键部署编排
+├── docker-compose.yml              # 本地签名模式部署编排
+└── docker-compose.controlplane.yml # Worker 控制平面模式部署编排（仅 /healthz，不暴露端口）
 ```
 
 ---
@@ -76,7 +84,7 @@ cp .env.example .env          # 填 R2_/S3_ 凭据与 MF_UID/MF_GID；.env 已�
 * `whitelist` 的 `allow_types`、`major_versions`、`exact_versions` 不能全空——全空等于「所有类型」，也就是当前 926 个版本、约 126 GiB 下载量。
 * `max_versions_per_major` 默认 `0`（该大版本下所有小版本）。协议要求一个大版本种子覆盖其全部小版本；设成 `2` 只会让客户端请求 `1.21.1` 时查不到而回退直连。
 * `major_versions` 的条目数不能超过 `max_major_groups`（`0` = 不限），超出会报错而不是静默丢弃。
-* 每个桶的 `name` 必须唯一；`local` 桶的 `local_dir` 必须唯一；`http_listen` 非空时 `http_serve_dir` 必须是某个本地桶的 `local_dir`，否则内置 HTTP 服务会对所有已发布文件回 404。
+* 每个桶的 `name` 必须唯一；`local` 桶的 `local_dir` 必须唯一；`http_listen` 非空时 `http_serve_dir` 必须是某个本地桶的 `local_dir`，否则内置 HTTP 服务会对所有已发布文件回 404。`control_plane.enabled=true` 时允许 `http_serve_dir` 为空，此时内置 HTTP 服务只提供 `/healthz`。
 * `namespace` 只允许 `[a-z0-9._-]`，且不能含 `..`（它会成为每个桶下的目录名）。
 * `piece_length` 必须是 2 的幂、不小于 16384、不大于 16777216。
 * `ns_mirrors` 是**合并**语义：写 `{}` 不会清空内置镜像列表，要清空请显式写 `null`（`trackers: []` 则会真正清空，但见下一条）。
@@ -210,6 +218,60 @@ Failed to create HTTP serve dir data/output/local-http: mkdir data/output: permi
 `./configs` 在 compose 里是 **`:ro` 只读挂载**：配置只读不写，做成只读能把「误写配置目录」变成挂载层的显式错误，也避免 entrypoint 去改宿主机上的配置文件。注意源文件不存在时 Docker 会建一个**空目录**顶替，程序会以 `Config file ... is not readable` 退出，而不是静默用默认配置。
 
 自定义 `user:`（Kubernetes `securityContext`、`docker run --user`）会跳过 entrypoint 的对齐逻辑——那是刻意的：既然你指定了身份，就不该再替你做 chown。此时请自行保证 `/app/data` 对该 uid 可写，否则会命中上面那条自检错误。
+
+---
+
+## Worker 控制平面模式
+
+`control_plane.enabled=true` 时，Provider 与 Worker 的分工是：
+
+| 组件 | 负责 |
+|---|---|
+| Provider | 轮询 Mojang、下载/缓存、打包 torrent 与 side objects、上传不可变对象到桶、请求签名、本地复核签名、心跳、完成后汇报 |
+| Worker（Cloudflare Workers + D1 + R2） | 校验机器 token、分配 revision、构建租约/心跳/过期回收、按 key 签发 NSCL 的 Minisign、以原子 claim 写最终 `latest.json` 与 `.minisig`、记录审计日志 |
+
+Provider **不需要也不应该持有 Minisign 私钥**；私钥只存在 Worker secret 中。Provider 配置 `control_plane.public_key` 用于本地复核 Worker 返回的签名，并固定写入 `state.json`（与本地签名模式相同的防换钥检查）。
+
+### 配置
+
+从 `configs/config.controlplane.example.json` 复制 `configs/config.json`，关键差异：
+
+* `control_plane.enabled`: `true`，`url` 为 Worker 源站（例如 `https://flux.nodest.one`；只允许 origin，不带路径），`token_env` 指定保存机器 token 的环境变量名，`public_key` 为客户端信任的 Minisign 公钥（`RW...`），`request_timeout` 为单次 Worker API 超时（默认 `2m`，示例 `30s`）。
+* `server.worker_id` 必须与 Worker 中该 token 绑定的 `generatedBy` 完全一致；`server.namespace` 与 `protocols.enabled` 也必须与 Worker 配置一致（Worker 默认允许 `v010,v011`，因此示例同时启用两个协议）。`worker_id` 会写入公开 NSCL 的 `generatedBy`，请使用固定的公开别名，不要包含主机名、机房或服务器编号等内部信息。
+* 只能启用 `s3` 桶；`local` 桶需删除或设 `enabled: false`。`http_serve_dir` 留空时内置 HTTP 服务只提供 `/healthz`，不再提供静态投递。
+* `minisign` 块保留 `auto_generate: false` 即可，不需要 `private_key_path`；`-keycheck` 在控制平面模式下打印并核对 `control_plane.public_key` 与 state 中固定的公钥。
+
+### 部署（ali121 示例）
+
+```bash
+mkdir -p /home/admin/apps/MagneticFlux /home/admin/apps_data/MagneticFlux/data
+# 把仓库放到 /home/admin/apps/MagneticFlux，将 config.controlplane.example.json 复制为 configs/config.json
+mkdir -p configs
+cp configs/config.controlplane.example.json configs/config.json
+cat > .env <<'EOF'
+MF_UID=$(id -u)
+MF_GID=$(id -g)
+MF_HOST_CONFIG_DIR=/home/admin/apps/MagneticFlux/configs
+MF_HOST_DATA_DIR=/home/admin/apps_data/MagneticFlux/data
+S3_ACCESS_KEY=...
+S3_SECRET_KEY=...
+MAGNETICFLUX_TOKEN=...
+EOF
+chmod 600 .env
+# 首次接管或强制修复时使用；正常运行不加 -force-publish
+docker compose -f docker-compose.controlplane.yml run --rm magneticflux -once -force-publish
+docker compose -f docker-compose.controlplane.yml up -d --build
+```
+
+* 数据目录默认 `./data` 挂载到 `/app/data`；生产部署按 `MF_HOST_DATA_DIR` 指向 `/home/admin/apps_data/MagneticFlux/data`（配置目录同理可用 `MF_HOST_CONFIG_DIR`）。首次全量构建会下载全部白名单版本；在 2 vCPU / 1.6 GiB 主机上示例把 `mojang.concurrency` 降到 8，若出现内存压力可进一步降到 4。**不要**为了省资源缩小 whitelist：清单只描述白名单内的版本，缩小会让已有版本从新清单中消失。
+* `docker-compose.controlplane.yml` 不发布 8080 端口；容器健康检查请求 `http://127.0.0.1:8080/healthz`。需要查看状态时在容器内执行 `wget -qO- http://127.0.0.1:8080/healthz`。
+* `.env` 与 `configs/config.json` 不要提交进 Git；`S3_*` 仍用于 Provider 直接上传不可变对象，`MAGNETICFLUX_TOKEN` 只用于 Worker API。
+* 首次启动前必须让 Worker D1 的 revision 不低于线上现有 `latest.json` 的 revision（见 Worker 仓库的 `scripts/bootstrap.mjs`）；不允许把 D1 重置为 0。Worker 已发布某 revision 后不能回退，局部上传失败时保持 pending，由后续更高 revision 修复。
+* 迁移用的 `can_force` token 只在首次接管/修复时需要；接管完成后应换成普通 token 或关闭该机器的 force 权限。
+
+### Worker 端约定
+
+Worker 仓库（`NodeStoneDev/MagneticFluxWorker`）提供 D1 迁移、机器 token 管理（`scripts/machine.mjs`，明文 token 只显示一次）与 `bootstrap` 脚本。API 为 `/v1/locks/{acquire,heartbeat,release,complete}`、`/v1/sign`、`/v1/status` 与 `/healthz`；错误码包括 `lock_held`、`already_published`、`stale_revision`、`lease_lost`、`publish_in_progress`、`publish_commit_failed`、`r2_write_failed` 等。Provider 对 `lock_held` / `already_published` 视为正常等待，对 `lease_lost` / `revision_mismatch` 立即取消当前租约上下文，对 5xx 的签名/完成请求做有限重试；`r2_write_failed` 与 `publish_commit_failed` 不会盲目重试完成请求（可能已写入部分指针），需按 Worker 运维说明处理后重试。
 
 ---
 
