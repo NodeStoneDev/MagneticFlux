@@ -63,6 +63,48 @@ type KeyPair struct {
 	PrivateKey ed25519.PrivateKey
 }
 
+// PublicKey is a parsed Minisign public key (the "RW..." string from minisign.pub).
+type PublicKey struct {
+	KeyID   [8]byte
+	Key     ed25519.PublicKey
+	Encoded string
+}
+
+// ParsePublicKey parses and validates a 56-character Base64 Minisign public key string.
+func ParsePublicKey(pubKeyStr string) (*PublicKey, error) {
+	trimmed := strings.TrimSpace(pubKeyStr)
+	pubRaw, err := base64.StdEncoding.DecodeString(trimmed)
+	if err != nil {
+		return nil, fmt.Errorf("decode minisign public key base64: %w", err)
+	}
+	if len(pubRaw) != 42 || pubRaw[0] != 'E' || pubRaw[1] != 'd' {
+		return nil, errors.New("invalid minisign public key: want base64 of 2-byte \"Ed\", 8-byte key id and 32-byte Ed25519 public key")
+	}
+	var keyID [8]byte
+	copy(keyID[:], pubRaw[2:10])
+	return &PublicKey{
+		KeyID:   keyID,
+		Key:     ed25519.PublicKey(pubRaw[10:42]),
+		Encoded: trimmed,
+	}, nil
+}
+
+// KeyIDString renders the key id the way the minisign CLI prints it.
+func (p *PublicKey) KeyIDString() string {
+	return fmt.Sprintf("%016X", binary.LittleEndian.Uint64(p.KeyID[:]))
+}
+
+// Fingerprint is the key id plus eight bytes of BLAKE2b over the encoded public key string.
+func (p *PublicKey) Fingerprint() string {
+	sum := blake2b256([]byte(p.Encoded))
+	return fmt.Sprintf("%s:%s", p.KeyIDString(), strings.ToUpper(hex.EncodeToString(sum[:8])))
+}
+
+// PublicKeyString returns the canonical Base64 Minisign public key string.
+func (p *PublicKey) PublicKeyString() string {
+	return p.Encoded
+}
+
 // GenerateKeyPair generates a new Minisign Ed25519 key pair with a random 8-byte keynum.
 func GenerateKeyPair() (*KeyPair, error) {
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)

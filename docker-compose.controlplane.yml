@@ -1,0 +1,30 @@
+services:
+  magneticflux:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: magneticflux
+    restart: unless-stopped
+    environment:
+      - TZ=UTC
+      - MF_UID=${MF_UID:-100}
+      - MF_GID=${MF_GID:-101}
+      # Bucket credentials: the provider still uploads torrents and side objects directly to R2.
+      - S3_ACCESS_KEY=${S3_ACCESS_KEY:?set S3_ACCESS_KEY in .env}
+      - S3_SECRET_KEY=${S3_SECRET_KEY:?set S3_SECRET_KEY in .env}
+      # Machine bearer token for the Worker control plane.
+      - MAGNETICFLUX_TOKEN=${MAGNETICFLUX_TOKEN:?set MAGNETICFLUX_TOKEN in .env}
+    volumes:
+      # Place configs/config.json (copied from configs/config.controlplane.example.json) here.
+      - ${MF_HOST_CONFIG_DIR:-./configs}:/app/configs:ro
+      - ${MF_HOST_DATA_DIR:-./data}:/app/data
+    # The built-in HTTP server is /healthz only (http_serve_dir is empty in control-plane
+    # mode). Do not publish 8080 to the internet; inspect health on the host with
+    #   docker compose -f docker-compose.controlplane.yml exec magneticflux \
+    #     wget -qO- http://127.0.0.1:8080/healthz
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s

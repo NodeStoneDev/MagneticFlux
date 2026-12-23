@@ -25,9 +25,15 @@ A Compass Provider —— 基于 [NodeStone Compass Protocol (NCP)](https://gith
    * **每个桶拥有独立的 `public_base_url`**：服务端为每个桶分别渲染包含该桶专属 `delivery.url` 的 `latest.json`，并分别执行 Ed25519 Minisign 签名生成对应的 `latest.json.minisig`。
    * 严格遵循「先输出/上传 `.torrent` 与内容寻址 side object（`assets/nsci/<sha256>.json`），后写入 `latest.json`，最后写入 `latest.json.minisig`」的发布顺序（签名上传失败会重试三次并回读确认可读）。`.torrent` 是桶级共享的，无论启用几个协议版本都只上传一次；side object 因文件名即内容哈希，桶内已存在则跳过上传，因此两个协议版本算出同一份索引时写的是同一个对象。
    * **已知且被接受的取舍**：`latest.json` 与 `latest.json.minisig` 是两次独立的写入，不是原子操作，因此在写入这对文件之间存在毫秒级窗口，客户端可能读到「新清单 + 旧签名」而被验签拒绝。这个窗口无法用对象存储的两次 PUT 消除；客户端有冷却重试，重试即可恢复，故本项目明确接受该现状，不做内容寻址或多版本指针。若要彻底消除，需要在 CDN 层做原子切换（例如 `latest-<revision>.json` + 单对象指针），属于部署侧决定。
-   * 发布成功后会清理桶内 `assets/torrents/` 下**清单已不再引用**的旧 `.torrent`（NCP 要求服务端退役旧种子）；清理是尽力而为，失败只记 WARNING，不会把已成功的发布判为失败。**内容寻址的外置对象（`assets/nsci/`、`assets/files/`）不参与清理**：它们的名字就是内容哈希，旧对象不可能是「错的对象」，而删掉一个仍被某份旧 `latest.json` 引用的哈希，会让缓存了那个 revision 的客户端取不到索引——代价是几百 KB 存储，换来每一版都可回溯。清理只看当前这份清单的引用，因此退役某个命名空间或协议版本时，它独占的种子会在下一次发布被回收，共享的种子会被保留。
+  * 发布成功后会清理桶内 `assets/torrents/` 下**清单已不再引用**的旧 `.torrent`（NCP 要求服务端退役旧种子）；清理是尽力而为，失败只记 WARNING，不会把已成功的发布判为失败。**内容寻址的外置对象（`assets/nsci/`、`assets/files/`）不参与清理**：它们的名字就是内容哈希，旧对象不可能是「错的对象」，而删掉一个仍被某份旧 `latest.json` 引用的哈希，会让缓存了那个 revision 的客户端取不到索引——代价是几百 KB 存储，换来每一版都可回溯。清理只看当前这份清单的引用，因此退役某个命名空间或协议版本时，它独占的种子会在下一次发布被回收，共享的种子会被保留。
   * 发布是「未完成即重试」语义：每轮开始前先把 `publish_pending` 落盘，只有全部桶都上传成功才清除；因此某个桶失败后，后续轮次会持续重试，而不是永远停在旧清单上。
   * 启动时会回读各桶已经在线上的 `latest.json`：若其 `revision` 大于本地 `state.json` 记录（例如状态文件丢失或从旧备份恢复），会自动采用线上更大的 revision 并安排下一次发布，避免发布比客户端已缓存版本更小的 revision 而被整份拒收；若线上清单属于其它 `namespace`，则直接报错退出。
+6. **Worker 控制平面模式 (`control_plane`)**：
+   * 可选模式。Provider 不再持有签名私钥，也不直接写 `latest.json` / `.minisig`；它只上传内容寻址的不可变对象（`.torrent`、`assets/nsci/*`、`assets/files/*`），清单渲染后交给 Cloudflare Worker 批量签名，最终指针由 Worker 原子写入 R2。
+   * Worker 分配 revision、维护构建锁与心跳（默认 900s 租约），并记录已签名/已发布 revision 与 trigger digest；同一 Mojang 状态已发布时其它节点得到 `already_published`，构建失败或心跳丢失时租约到期后可被接手。
+   * Provider 启动时用 Worker `/v1/status` 对账 revision（只能向上），本地验签 Worker 返回的 Minisign 后调用 `complete`；Worker 确认发布前，provider 的 `publish_pending` 保持为真，`/healthz` 返回 503。
+   * v0.10 / v0.11 仍使用 `latest.json.minisig`；NCP v0.12 草案将签名文件名改为 `latest.json.<revision>.minisig`，由 Worker 按协议版本选择写法。
+   * **两种凭证来源**：本地配置模式继续从 `config.json` + 环境变量读取 S3 凭据（兼容保留）；**token-only 托管模式**只需 `MAGNETICFLUX_TOKEN`，Provider 通过 Worker `/v1/provider/bootstrap` 获取完整配置和 S3 凭据，凭据只保存在内存，每天刷新；token 被撤销或刷新失败时清除内存配置/凭据并停止，不会用旧凭据继续打包。
 
 ---
 
@@ -37,8 +43,10 @@ A Compass Provider —— 基于 [NodeStone Compass Protocol (NCP)](https://gith
 
 ├── cmd/provider/main.go            # CLI 入口、定时轮询守护进程与内置 HTTP Delivery 服务
 ├── configs/config.example.json     # 完整配置文件模板
+├── configs/config.controlplane.example.json # 控制平面配置模板（仅 S3/R2 桶；也作为托管模式写入 Worker 的机器配置种子）
 ├── internal/
 │   ├── config/                     # 配置结构体加载与校验
+│   ├── controlplane/               # Worker HTTP 客户端（bootstrap/锁/心跳/签名/完成/状态）
 │   ├── mojang/                     # Mojang 轮询、白名单过滤、依赖解析与并发缓存下载引擎
 │   ├── norm/                       # RFC 3986 URL 规范化与 NSFID (url:<Base64> / sha256:<Hex>) 编码
 │   ├── packer/                     # BitTorrent v2 (BEP-52) Merkle 树、Bencode 与种子构建器
@@ -52,7 +60,9 @@ A Compass Provider —— 基于 [NodeStone Compass Protocol (NCP)](https://gith
 │   ├── signer/                     # 纯 Go Minisign 密钥生成、签名与验签实现
 │   └── state/                      # 本地持久化状态与文件 Merkle 缓存管理
 ├── Dockerfile                      # 多阶段构建 Docker 镜像
-└── docker-compose.yml              # Docker Compose 一键部署编排
+├── docker-compose.yml              # 本地签名模式部署编排
+├── docker-compose.controlplane.yml # 本地配置的 Worker 控制平面模式编排（仅 /healthz）
+└── docker-compose.managed.yml      # token-only 托管模式编排（无 configs 卷、无 S3 环境变量）
 ```
 
 ---
@@ -76,7 +86,7 @@ cp .env.example .env          # 填 R2_/S3_ 凭据与 MF_UID/MF_GID；.env 已�
 * `whitelist` 的 `allow_types`、`major_versions`、`exact_versions` 不能全空——全空等于「所有类型」，也就是当前 926 个版本、约 126 GiB 下载量。
 * `max_versions_per_major` 默认 `0`（该大版本下所有小版本）。协议要求一个大版本种子覆盖其全部小版本；设成 `2` 只会让客户端请求 `1.21.1` 时查不到而回退直连。
 * `major_versions` 的条目数不能超过 `max_major_groups`（`0` = 不限），超出会报错而不是静默丢弃。
-* 每个桶的 `name` 必须唯一；`local` 桶的 `local_dir` 必须唯一；`http_listen` 非空时 `http_serve_dir` 必须是某个本地桶的 `local_dir`，否则内置 HTTP 服务会对所有已发布文件回 404。
+* 每个桶的 `name` 必须唯一；`local` 桶的 `local_dir` 必须唯一；`http_listen` 非空时 `http_serve_dir` 必须是某个本地桶的 `local_dir`，否则内置 HTTP 服务会对所有已发布文件回 404。`control_plane.enabled=true` 时允许 `http_serve_dir` 为空，此时内置 HTTP 服务只提供 `/healthz`。
 * `namespace` 只允许 `[a-z0-9._-]`，且不能含 `..`（它会成为每个桶下的目录名）。
 * `piece_length` 必须是 2 的幂、不小于 16384、不大于 16777216。
 * `ns_mirrors` 是**合并**语义：写 `{}` 不会清空内置镜像列表，要清空请显式写 `null`（`trackers: []` 则会真正清空，但见下一条）。
@@ -213,6 +223,84 @@ Failed to create HTTP serve dir data/output/local-http: mkdir data/output: permi
 
 ---
 
+## Worker 控制平面模式
+
+`control_plane.enabled=true` 时，Provider 与 Worker 的分工是：
+
+| 组件 | 负责 |
+|---|---|
+| Provider | 轮询 Mojang、下载/缓存、打包 torrent 与 side objects、上传不可变对象到桶、请求签名、本地复核签名、心跳、完成后汇报 |
+| Worker（Cloudflare Workers + D1 + R2） | 校验机器 token、分配 revision、构建租约/心跳/过期回收、按 key 签发 NSCL 的 Minisign、以原子 claim 写最终 `latest.json` 与 `.minisig`、记录审计日志 |
+
+Provider **不需要也不应该持有 Minisign 私钥**；私钥只存在 Worker secret 中。Provider 配置 `control_plane.public_key` 用于本地复核 Worker 返回的签名，并固定写入 `state.json`（与本地签名模式相同的防换钥检查）。
+
+### Token-only 托管模式（推荐，`docker-compose.managed.yml`）
+
+这是“只需要一个 token 就能完整部署”的模式：Provider 不挂载 `config.json`，也不需要 `S3_*` 环境变量，只配置 `MAGNETICFLUX_TOKEN`（`MAGNETICFLUX_CONTROL_PLANE_URL` 可选，默认 `https://flux.nodest.one`）。
+
+* **启动**：Provider 请求 `GET /v1/provider/bootstrap`（Bearer token）。Worker 校验 token/机器状态后返回 `name`、`generatedBy`、`namespace`、`bucket` 列表、`configVersion`、`stateVersion`、`refreshAfterSeconds`、完整 `config`，以及每个 bucket 的 S3 `credentials`（endpoint/region/bucket/prefix/force_path_style/access_key/secret_key）。
+* **配置与凭据合并**：Provider 严格解析完整 `config`，用 Worker 返回的机器身份覆盖 `server.worker_id` / `server.namespace`，用 `credentials` 覆盖 enabled bucket 的 S3 连接参数和密钥，并清空 `access_key_env` / `secret_key_env`；`buckets`、`credentials` 与机器 bucket 集合必须完全一致。合并后的配置通过正常的 `Validate` 后才启动。凭据只存在于进程内存，**不会写入 `config.json`、`state.json`、日志或磁盘**。
+* **Worker 侧准备**（具体命令以 Worker 仓库 README 为准）：应用 `0002` 迁移；设置 Worker secret `CREDENTIAL_ENCRYPTION_KEY`（base64 编码的 32 字节密钥，用于加密 D1 中的 S3 凭据）；用 `scripts/config.mjs set` 写入完整机器配置；用 `scripts/credentials.mjs set` 写入/轮换 S3 凭据；用 `scripts/machine.mjs create` 创建机器 token；`BOOTSTRAP_REFRESH_SECONDS` 控制刷新间隔（默认 86400 秒）。
+* **每日刷新与故障语义**：Provider 按 Worker 返回的间隔（默认 24h）在同步边界重新 bootstrap。`stateVersion` / `configVersion` 变化时重建内部 `ProviderService` 并切换到新凭据；`generatedBy` / `namespace` / bucket 集合或 `http_listen` / `http_serve_dir` 变化被视为需要重启（清空内存配置与凭据并退出，容器重启后按新配置启动）。**任何 bootstrap/refresh 失败**（token 被撤销返回 401/403，或 Worker/控制面不可用）都会清空内存配置和 S3 凭据并退出，不会用旧配置或旧凭据继续打包。运行中 acquire/sign/complete 遇到 401/403 会立即触发一次刷新，刷新失败同样清空并停止。
+* **部署**（在仓库根目录）：
+  ```bash
+  cat > .env <<'EOF'
+  MF_UID=...
+  MF_GID=...
+  MF_HOST_DATA_DIR=/home/admin/apps_data/MagneticFlux/data
+  MAGNETICFLUX_TOKEN=...
+  # 可选：MAGNETICFLUX_CONTROL_PLANE_URL=https://flux.nodest.one
+  EOF
+  chmod 600 .env
+  docker compose -f docker-compose.managed.yml up -d --build
+  ```
+  `docker-compose.managed.yml` 通过 `command: ["-managed"]` 强制托管模式（镜像内仍带默认 `config.example.json`，但不会读取）；也支持在**没有 config 文件且未显式传 `-config`** 时，只要设置了 `MAGNETICFLUX_TOKEN` 就自动进入托管模式。不需要 `configs/` 卷，也不需要 `S3_ACCESS_KEY` / `S3_SECRET_KEY`。
+* **检查/调试**：`docker compose -f docker-compose.managed.yml run --rm magneticflux -managed -keycheck` 会通过 bootstrap 获取公钥并与 `state.json` 中固定的公钥核对；`/healthz` 仍在容器内 8080 端口提供。单次同步可加 `-once`（与 `-force-publish` 组合使用需谨慎）。
+* **兼容性**：下方“本地配置模式”完整保留。`docker-compose.controlplane.yml`（挂载 `config.json` 并从 `.env` 读取 `S3_*`）和本地签名模式的 `docker-compose.yml` 都不受影响；只有显式 `-managed` / `MAGNETICFLUX_MANAGED=1`，或默认配置路径缺失且设置了 `MAGNETICFLUX_TOKEN` 时才会进入托管模式。
+
+### 本地配置模式（兼容，保留）
+
+从 `configs/config.controlplane.example.json` 复制 `configs/config.json`，关键差异：
+
+* `control_plane.enabled`: `true`，`url` 为 Worker 源站（例如 `https://flux.nodest.one`；只允许 origin，不带路径），`token_env` 指定保存机器 token 的环境变量名，`public_key` 为客户端信任的 Minisign 公钥（`RW...`），`request_timeout` 为单次 Worker API 超时（默认 `2m`，示例 `30s`）。
+* `server.worker_id` 必须与 Worker 中该 token 绑定的 `generatedBy` 完全一致；`server.namespace` 与 `protocols.enabled` 也必须与 Worker 配置一致（Worker 默认允许 `v010,v011`，因此示例同时启用两个协议）。`worker_id` 会写入公开 NSCL 的 `generatedBy`，请使用固定的公开别名，不要包含主机名、机房或服务器编号等内部信息。
+* 只能启用 `s3` 桶；`local` 桶需删除或设 `enabled: false`。`http_serve_dir` 留空时内置 HTTP 服务只提供 `/healthz`，不再提供静态投递。
+* `minisign` 块保留 `auto_generate: false` 即可，不需要 `private_key_path`；`-keycheck` 在控制平面模式下打印并核对 `control_plane.public_key` 与 state 中固定的公钥。
+
+### 本地配置模式部署（ali121 示例）
+
+```bash
+mkdir -p /home/admin/apps/MagneticFlux /home/admin/apps_data/MagneticFlux/data
+# 把仓库放到 /home/admin/apps/MagneticFlux，将 config.controlplane.example.json 复制为 configs/config.json
+mkdir -p configs
+cp configs/config.controlplane.example.json configs/config.json
+cat > .env <<'EOF'
+MF_UID=$(id -u)
+MF_GID=$(id -g)
+MF_HOST_CONFIG_DIR=/home/admin/apps/MagneticFlux/configs
+MF_HOST_DATA_DIR=/home/admin/apps_data/MagneticFlux/data
+S3_ACCESS_KEY=...
+S3_SECRET_KEY=...
+MAGNETICFLUX_TOKEN=...
+EOF
+chmod 600 .env
+# 首次接管或强制修复时使用；正常运行不加 -force-publish
+docker compose -f docker-compose.controlplane.yml run --rm magneticflux -once -force-publish
+docker compose -f docker-compose.controlplane.yml up -d --build
+```
+
+* 数据目录默认 `./data` 挂载到 `/app/data`；生产部署按 `MF_HOST_DATA_DIR` 指向 `/home/admin/apps_data/MagneticFlux/data`（配置目录同理可用 `MF_HOST_CONFIG_DIR`）。首次全量构建会下载全部白名单版本；在 2 vCPU / 1.6 GiB 主机上示例把 `mojang.concurrency` 降到 8，若出现内存压力可进一步降到 4。**不要**为了省资源缩小 whitelist：清单只描述白名单内的版本，缩小会让已有版本从新清单中消失。
+* `docker-compose.controlplane.yml` 不发布 8080 端口；容器健康检查请求 `http://127.0.0.1:8080/healthz`。需要查看状态时在容器内执行 `wget -qO- http://127.0.0.1:8080/healthz`。
+* `.env` 与 `configs/config.json` 不要提交进 Git；本模式中 `S3_*` 仍用于 Provider 直接上传不可变对象，`MAGNETICFLUX_TOKEN` 只用于 Worker API。托管模式见上一节。
+* 首次启动前必须让 Worker D1 的 revision 不低于线上现有 `latest.json` 的 revision（见 Worker 仓库的 `scripts/bootstrap.mjs`）；不允许把 D1 重置为 0。Worker 已发布某 revision 后不能回退，局部上传失败时保持 pending，由后续更高 revision 修复。
+* 迁移用的 `can_force` token 只在首次接管/修复时需要；接管完成后应换成普通 token 或关闭该机器的 force 权限。
+
+### Worker 端约定
+
+Worker 仓库（`NodeStoneDev/MagneticFluxWorker`）提供 D1 迁移、机器 token 管理（`scripts/machine.mjs`，明文 token 只显示一次）与 `bootstrap` 脚本。API 为 `/v1/locks/{acquire,heartbeat,release,complete}`、`/v1/sign`、`/v1/status` 与 `/healthz`；错误码包括 `lock_held`、`already_published`、`stale_revision`、`lease_lost`、`publish_in_progress`、`publish_commit_failed`、`r2_write_failed` 等。Provider 对 `lock_held` / `already_published` 视为正常等待，对 `lease_lost` / `revision_mismatch` 立即取消当前租约上下文，对 5xx 的签名/完成请求做有限重试；`r2_write_failed` 与 `publish_commit_failed` 不会盲目重试完成请求（可能已写入部分指针），需按 Worker 运维说明处理后重试。
+
+---
+
 ## 本地编译与命令行参数
 
 `go.mod` 里的 `go 1.22` 是**语言下限**，不是要发货的工具链：标准库会被静态链进二进制，用旧的小版本构建等于把那个小版本的 `net/http`、`crypto/x509` 公告一起发出去。CI 因此分两路——`1.22.x` 只验证下限仍可编译，其余 job（测试、fuzz、lint、govulncheck）跑 `stable`；Docker 镜像的 `GO_VERSION` 默认取当前版本（见 Dockerfile 注释）。
@@ -242,6 +330,13 @@ go build -o magneticflux ./cmd/provider
 
 # 常驻守护进程运行
 ./magneticflux -config ./configs/config.json
+
+# token-only 托管模式（不读本地 config；从 Worker 获取完整配置与 S3 凭据）
+MAGNETICFLUX_TOKEN=... ./magneticflux -managed
+
+# 托管模式单次同步 / 密钥核对（也可在 docker-compose.managed.yml 中加 -once / -keycheck）
+MAGNETICFLUX_TOKEN=... ./magneticflux -managed -once
+MAGNETICFLUX_TOKEN=... ./magneticflux -managed -keycheck
 
 # 打印构建版本（发布产物由 -ldflags "-X main.version=..." 注入，未注入时为 dev）
 ./magneticflux -version

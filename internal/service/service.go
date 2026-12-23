@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/NodeStoneDev/magneticflux/internal/config"
+	"github.com/NodeStoneDev/magneticflux/internal/controlplane"
 	"github.com/NodeStoneDev/magneticflux/internal/mojang"
 	"github.com/NodeStoneDev/magneticflux/internal/norm"
 	"github.com/NodeStoneDev/magneticflux/internal/packer"
@@ -35,12 +36,14 @@ import (
 // 6. Build bucket-specific NSCL (`latest.json`) across all enabled NCP protocol versions (`/v011`, ...)
 // 7. Sign each bucket's NSCL with Minisign and upload/write to all configured buckets (Local HTTP dir + S3 buckets)
 type ProviderService struct {
-	cfg      *config.Config
-	store    *state.Store
-	engine   *mojang.Engine
-	keyPair  *signer.KeyPair
-	builders []protocol.VersionBuilder
-	buckets  []*publisher.BucketPublisher
+	cfg       *config.Config
+	store     *state.Store
+	engine    *mojang.Engine
+	keyPair   *signer.KeyPair
+	control   *controlplane.Client
+	publicKey string
+	builders  []protocol.VersionBuilder
+	buckets   []*publisher.BucketPublisher
 }
 
 func NewProviderService(cfg *config.Config) (*ProviderService, error) {
@@ -70,16 +73,26 @@ func NewProviderService(cfg *config.Config) (*ProviderService, error) {
 		engine.SetRetryPolicy(cfg.Mojang.MaxAttempts, d)
 	}
 
-	keyExisted := fileExists(cfg.Minisign.PrivateKeyPath)
-	kp, err := signer.LoadPrivateKey(cfg.Minisign.PrivateKeyPath, cfg.Minisign.AutoGenerate)
-	if err != nil {
-		return nil, err
-	}
-	if cfg.Minisign.AutoGenerate && !keyExisted {
-		log.Printf("[Minisign] WARNING: no signing key at %s, so a new one was generated (%s). "+
-			"Everything signed with it will be rejected by clients that trust the previous key. "+
-			"Keep the key outside the data volume, mount it read-only, and set minisign.auto_generate=false.",
-			cfg.Minisign.PrivateKeyPath, kp.Fingerprint())
+	// In control-plane mode the Worker owns signing and pointers. The provider only reads the
+	// configured public key (to verify returned signatures) and never needs the private key.
+	var (
+		kp        *signer.KeyPair
+		publicKey string
+	)
+	if !cfg.ControlPlaneEnabled() {
+		keyExisted := fileExists(cfg.Minisign.PrivateKeyPath)
+		loaded, loadErr := signer.LoadPrivateKey(cfg.Minisign.PrivateKeyPath, cfg.Minisign.AutoGenerate)
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		kp = loaded
+		publicKey = kp.PublicKeyString()
+		if cfg.Minisign.AutoGenerate && !keyExisted {
+			log.Printf("[Minisign] WARNING: no signing key at %s, so a new one was generated (%s). "+
+				"Everything signed with it will be rejected by clients that trust the previous key. "+
+				"Keep the key outside the data volume, mount it read-only, and set minisign.auto_generate=false.",
+				cfg.Minisign.PrivateKeyPath, kp.Fingerprint())
+		}
 	}
 
 	var builders []protocol.VersionBuilder
@@ -97,12 +110,13 @@ func NewProviderService(cfg *config.Config) (*ProviderService, error) {
 	}
 
 	svc := &ProviderService{
-		cfg:      cfg,
-		store:    store,
-		engine:   engine,
-		keyPair:  kp,
-		builders: builders,
-		buckets:  buckets,
+		cfg:       cfg,
+		store:     store,
+		engine:    engine,
+		keyPair:   kp,
+		publicKey: publicKey,
+		builders:  builders,
+		buckets:   buckets,
 	}
 
 	// state.json is the only record of the revision this provider has reached. If it is lost or
@@ -110,6 +124,25 @@ func NewProviderService(cfg *config.Config) (*ProviderService, error) {
 	// would make every client reject the manifest permanently. Reconcile upwards before serving.
 	reconcileCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	if cfg.ControlPlaneEnabled() {
+		client, clientErr := controlplane.NewClient(cfg.ControlPlane.URL, cfg.ControlPlane.ResolvedToken(), cfg.ControlPlane.ParsedRequestTimeout())
+		if clientErr != nil {
+			return nil, clientErr
+		}
+		pub, pubErr := signer.ParsePublicKey(cfg.ControlPlane.PublicKey)
+		if pubErr != nil {
+			return nil, pubErr
+		}
+		svc.control = client
+		svc.publicKey = pub.PublicKeyString()
+		if err := svc.reconcileControlPlane(reconcileCtx); err != nil {
+			return nil, err
+		}
+		if err := store.PinSigningKey(svc.publicKey); err != nil {
+			return nil, err
+		}
+		return svc, nil
+	}
 	if err := svc.reconcilePublishedRevisions(reconcileCtx); err != nil {
 		return nil, err
 	}
@@ -171,6 +204,12 @@ func (s *ProviderService) reconcilePublishedRevisions(ctx context.Context) error
 }
 
 func (s *ProviderService) PublicKeyString() string {
+	if s.publicKey != "" {
+		return s.publicKey
+	}
+	if s.keyPair == nil {
+		return ""
+	}
 	return s.keyPair.PublicKeyString()
 }
 
@@ -183,149 +222,17 @@ func (s *ProviderService) SetAllowPrivateEgress(allow bool) {
 // SyncOnce executes a single poll-pack-sign-publish cycle.
 // It returns (updated bool, revision int64, err error).
 func (s *ProviderService) SyncOnce(ctx context.Context, forcePublish bool) (bool, int64, error) {
-	log.Printf("[Poller] Fetching Mojang manifest from %s ...", s.cfg.Mojang.ManifestURL)
-	manifestBytes, err := s.engine.FetchRaw(ctx, s.cfg.Mojang.ManifestURL)
+	if s.control != nil {
+		return s.syncControlPlane(ctx, forcePublish)
+	}
+
+	cycle, err := s.fetchManifestCycle(ctx)
 	if err != nil {
-		return false, s.store.Revision(), fmt.Errorf("fetch manifest: %w", err)
-	}
-
-	manifestSHA := sha256SumHex(manifestBytes)
-	normManifestURL, _, err := norm.NormalizeURL(s.cfg.Mojang.ManifestURL)
-	if err != nil {
-		return false, s.store.Revision(), fmt.Errorf("normalize manifest url: %w", err)
-	}
-
-	var manifest mojang.VersionManifestV2
-	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
-		return false, s.store.Revision(), fmt.Errorf("decode manifest json: %w", err)
-	}
-
-	groups := mojang.FilterAndGroupVersions(&manifest, s.cfg.Mojang.Whitelist)
-	log.Printf("[Filter] Whitelist matched %d major version group(s)", len(groups))
-	if len(groups) == 0 {
-		// Publishing here would delete every torrent from every client's cache (the manifest lists
-		// no hashes, so the client drops everything it saved) and sign it as a legitimate update.
-		// A whitelist that matches nothing is almost always a typo in a version id.
-		return false, s.store.Revision(), fmt.Errorf("whitelist matched no major version group: check whitelist.allow_types/major_versions/exact_versions against %s. Refusing to publish an empty manifest over existing torrents", s.cfg.Mojang.ManifestURL)
-	}
-
-	configDigest := s.packerConfigDigest()
-
-	anyGroupRepacked := false
-	activeMajors := make(map[string]bool)
-	var majorArtifacts []protocol.TorrentArtifact
-
-	torrentsCacheDir := filepath.Join(s.cfg.Storage.CacheDir, "torrents")
-	if err := os.MkdirAll(torrentsCacheDir, 0o755); err != nil {
 		return false, s.store.Revision(), err
 	}
-
-	for _, grp := range groups {
-		activeMajors[grp.Major] = true
-
-		targetVerIDs := make([]string, 0, len(grp.Versions))
-		for _, v := range grp.Versions {
-			targetVerIDs = append(targetVerIDs, v.ID)
-		}
-
-		needsRepack, cachedRec := s.store.NeedsRepack(grp.Major, targetVerIDs, s.cfg.Packer.PieceLength, configDigest)
-		if !needsRepack {
-			// Load already-packed torrent from local cache
-			tBytes, readErr := os.ReadFile(cachedRec.TorrentLocalPath)
-			if readErr == nil && len(tBytes) > 0 && isValidTorrentBytes(tBytes) {
-				log.Printf("[Packer] Major group %s (%s) is up-to-date (versions=%v, hash=%s), reusing cached torrent",
-					grp.Major, grp.TorrentName, cachedRec.PackedVersions, shortHash(cachedRec.InfoHashV2))
-				majorArtifacts = append(majorArtifacts, protocol.TorrentArtifact{
-					Major:        grp.Major,
-					Name:         cachedRec.TorrentName,
-					InfoHashV2:   cachedRec.InfoHashV2,
-					TorrentBytes: tBytes,
-					EntryURLs:    cachedRec.EntryURLs,
-				})
-				continue
-			}
-			// Falling through repacks unconditionally; the flag is recomputed below.
-		}
-
-		log.Printf("[Packer] Resolving & downloading files for major group %s (%s), target versions: %v ...",
-			grp.Major, grp.TorrentName, targetVerIDs)
-
-		items, err := s.engine.ResolveAndDownloadMajorGroup(ctx, grp)
-		if err != nil {
-			return false, s.store.Revision(), fmt.Errorf("resolve/download major group %s: %w", grp.Major, err)
-		}
-
-		log.Printf("[Packer] Computing BEP-52 Merkle tree (piece_length=%d) for %d file(s) in %s ...",
-			s.cfg.Packer.PieceLength, len(items), grp.TorrentName)
-
-		fileEntries := make([]packer.FileEntry, 0, len(items))
-		var entryURLs []string
-
-		for _, it := range items {
-			merkleRes, err := s.store.GetOrComputeFileMerkle(it.RelKey, it.LocalPath, s.cfg.Packer.PieceLength)
-			if err != nil {
-				return false, s.store.Revision(), fmt.Errorf("compute merkle for %s: %w", it.LocalPath, err)
-			}
-			fileEntries = append(fileEntries, packer.FileEntry{
-				Segments: it.Segments,
-				Merkle:   *merkleRes,
-			})
-			if it.IsEntryFile {
-				entryURLs = append(entryURLs, it.NormalizedURL)
-			}
-		}
-		sort.Strings(entryURLs)
-
-		built, err := packer.BuildTorrent(packer.TorrentOptions{
-			Name:         grp.TorrentName,
-			PieceLength:  s.cfg.Packer.PieceLength,
-			CreatedBy:    s.cfg.Packer.CreatedBy,
-			CreationDate: time.Now().UTC().Unix(),
-			NSSchemes:    s.cfg.Packer.NSSchemes,
-			NSMirrors:    s.cfg.Packer.NSMirrors,
-			Trackers:     s.cfg.Packer.Trackers,
-			WebSeedURLs:  s.cfg.Packer.WebSeedURLs,
-			Files:        fileEntries,
-		})
-		if err != nil {
-			return false, s.store.Revision(), fmt.Errorf("build torrent %s: %w", grp.TorrentName, err)
-		}
-
-		torrentLocalPath := filepath.Join(torrentsCacheDir, built.InfoHashV2+".torrent")
-		if err := writeFileAtomic(torrentLocalPath, built.TorrentBytes, 0o644); err != nil {
-			return false, s.store.Revision(), fmt.Errorf("save cached torrent %s: %w", torrentLocalPath, err)
-		}
-
-		rec := state.MajorGroupRecord{
-			Major:            grp.Major,
-			TorrentName:      grp.TorrentName,
-			InfoHashV2:       built.InfoHashV2,
-			TorrentLocalPath: torrentLocalPath,
-			TorrentSHA256:    sha256SumHex(built.TorrentBytes),
-			PackedVersions:   targetVerIDs,
-			EntryURLs:        entryURLs,
-			PieceLength:      s.cfg.Packer.PieceLength,
-			ConfigDigest:     configDigest,
-		}
-		if err := s.store.UpdateMajorGroup(rec); err != nil {
-			return false, s.store.Revision(), fmt.Errorf("save major group state %s: %w", grp.Major, err)
-		}
-
-		log.Printf("[Packer] Built %s -> InfoHash v2: %s (%d files, %d entry manifests)",
-			built.Name, built.InfoHashV2, len(fileEntries), len(entryURLs))
-
-		majorArtifacts = append(majorArtifacts, protocol.TorrentArtifact{
-			Major:        grp.Major,
-			Name:         built.Name,
-			InfoHashV2:   built.InfoHashV2,
-			TorrentBytes: built.TorrentBytes,
-			EntryURLs:    entryURLs,
-		})
-		anyGroupRepacked = true
-	}
-
-	if err := s.store.PruneMajorGroups(activeMajors); err != nil {
-		log.Printf("[Packer] WARNING: failed to prune stale major groups: %v", err)
+	anyGroupRepacked, majorArtifacts, err := s.packMajorGroups(ctx, cycle.Groups, cycle.ConfigDigest)
+	if err != nil {
+		return false, s.store.Revision(), err
 	}
 
 	// Skipping is only safe when nothing was re-packed AND nothing is left unpublished. The
@@ -357,9 +264,9 @@ func (s *ProviderService) SyncOnce(ctx context.Context, forcePublish bool) (bool
 		GenerateDate: time.Now().UTC(),
 		RawFiles: []protocol.RawFileArtifact{
 			{
-				NormalizedURL: normManifestURL,
-				SHA256Hex:     manifestSHA,
-				Content:       manifestBytes,
+				NormalizedURL: cycle.NormalizedManifestURL,
+				SHA256Hex:     cycle.ManifestSHA,
+				Content:       cycle.ManifestBytes,
 			},
 		},
 		MajorTorrents: majorArtifacts,
@@ -389,6 +296,177 @@ func (s *ProviderService) SyncOnce(ctx context.Context, forcePublish bool) (bool
 	s.pruneStaleTorrents(buildCtx)
 
 	return true, newRev, nil
+}
+
+// manifestCycle is one fetched, filtered Mojang manifest plus the values derived from it that
+// both the legacy publisher and the control-plane publisher need.
+type manifestCycle struct {
+	ManifestBytes         []byte
+	ManifestSHA           string
+	NormalizedManifestURL string
+	ConfigDigest          string
+	Groups                []mojang.MajorVersionGroup
+}
+
+func (s *ProviderService) fetchManifestCycle(ctx context.Context) (*manifestCycle, error) {
+	log.Printf("[Poller] Fetching Mojang manifest from %s ...", s.cfg.Mojang.ManifestURL)
+	manifestBytes, err := s.engine.FetchRaw(ctx, s.cfg.Mojang.ManifestURL)
+	if err != nil {
+		return nil, fmt.Errorf("fetch manifest: %w", err)
+	}
+
+	normManifestURL, _, err := norm.NormalizeURL(s.cfg.Mojang.ManifestURL)
+	if err != nil {
+		return nil, fmt.Errorf("normalize manifest url: %w", err)
+	}
+
+	var manifest mojang.VersionManifestV2
+	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
+		return nil, fmt.Errorf("decode manifest json: %w", err)
+	}
+
+	groups := mojang.FilterAndGroupVersions(&manifest, s.cfg.Mojang.Whitelist)
+	log.Printf("[Filter] Whitelist matched %d major version group(s)", len(groups))
+	if len(groups) == 0 {
+		// Publishing here would delete every torrent from every client's cache (the manifest lists
+		// no hashes, so the client drops everything it saved) and sign it as a legitimate update.
+		// A whitelist that matches nothing is almost always a typo in a version id.
+		return nil, fmt.Errorf("whitelist matched no major version group: check whitelist.allow_types/major_versions/exact_versions against %s. Refusing to publish an empty manifest over existing torrents", s.cfg.Mojang.ManifestURL)
+	}
+
+	return &manifestCycle{
+		ManifestBytes:         manifestBytes,
+		ManifestSHA:           sha256SumHex(manifestBytes),
+		NormalizedManifestURL: normManifestURL,
+		ConfigDigest:          s.packerConfigDigest(),
+		Groups:                groups,
+	}, nil
+}
+
+// packMajorGroups reuses cached torrents when the version set and packer configuration are
+// unchanged and downloads/repacks the rest. It returns whether at least one group was rebuilt.
+func (s *ProviderService) packMajorGroups(ctx context.Context, groups []mojang.MajorVersionGroup, configDigest string) (bool, []protocol.TorrentArtifact, error) {
+	anyGroupRepacked := false
+	activeMajors := make(map[string]bool)
+	var majorArtifacts []protocol.TorrentArtifact
+
+	torrentsCacheDir := filepath.Join(s.cfg.Storage.CacheDir, "torrents")
+	if err := os.MkdirAll(torrentsCacheDir, 0o755); err != nil {
+		return false, nil, err
+	}
+
+	for _, grp := range groups {
+		activeMajors[grp.Major] = true
+		targetVerIDs := targetVersionIDs(grp)
+
+		needsRepack, cachedRec := s.store.NeedsRepack(grp.Major, targetVerIDs, s.cfg.Packer.PieceLength, configDigest)
+		if !needsRepack {
+			// Load already-packed torrent from local cache
+			tBytes, readErr := os.ReadFile(cachedRec.TorrentLocalPath)
+			if readErr == nil && len(tBytes) > 0 && isValidTorrentBytes(tBytes) {
+				log.Printf("[Packer] Major group %s (%s) is up-to-date (versions=%v, hash=%s), reusing cached torrent",
+					grp.Major, grp.TorrentName, cachedRec.PackedVersions, shortHash(cachedRec.InfoHashV2))
+				majorArtifacts = append(majorArtifacts, protocol.TorrentArtifact{
+					Major:        grp.Major,
+					Name:         cachedRec.TorrentName,
+					InfoHashV2:   cachedRec.InfoHashV2,
+					TorrentBytes: tBytes,
+					EntryURLs:    cachedRec.EntryURLs,
+				})
+				continue
+			}
+			// Falling through repacks unconditionally; the flag is recomputed below.
+		}
+
+		log.Printf("[Packer] Resolving & downloading files for major group %s (%s), target versions: %v ...",
+			grp.Major, grp.TorrentName, targetVerIDs)
+
+		items, err := s.engine.ResolveAndDownloadMajorGroup(ctx, grp)
+		if err != nil {
+			return false, nil, fmt.Errorf("resolve/download major group %s: %w", grp.Major, err)
+		}
+
+		log.Printf("[Packer] Computing BEP-52 Merkle tree (piece_length=%d) for %d file(s) in %s ...",
+			s.cfg.Packer.PieceLength, len(items), grp.TorrentName)
+
+		fileEntries := make([]packer.FileEntry, 0, len(items))
+		var entryURLs []string
+
+		for _, it := range items {
+			merkleRes, err := s.store.GetOrComputeFileMerkle(it.RelKey, it.LocalPath, s.cfg.Packer.PieceLength)
+			if err != nil {
+				return false, nil, fmt.Errorf("compute merkle for %s: %w", it.LocalPath, err)
+			}
+			fileEntries = append(fileEntries, packer.FileEntry{
+				Segments: it.Segments,
+				Merkle:   *merkleRes,
+			})
+			if it.IsEntryFile {
+				entryURLs = append(entryURLs, it.NormalizedURL)
+			}
+		}
+		sort.Strings(entryURLs)
+
+		built, err := packer.BuildTorrent(packer.TorrentOptions{
+			Name:         grp.TorrentName,
+			PieceLength:  s.cfg.Packer.PieceLength,
+			CreatedBy:    s.cfg.Packer.CreatedBy,
+			CreationDate: time.Now().UTC().Unix(),
+			NSSchemes:    s.cfg.Packer.NSSchemes,
+			NSMirrors:    s.cfg.Packer.NSMirrors,
+			Trackers:     s.cfg.Packer.Trackers,
+			WebSeedURLs:  s.cfg.Packer.WebSeedURLs,
+			Files:        fileEntries,
+		})
+		if err != nil {
+			return false, nil, fmt.Errorf("build torrent %s: %w", grp.TorrentName, err)
+		}
+
+		torrentLocalPath := filepath.Join(torrentsCacheDir, built.InfoHashV2+".torrent")
+		if err := writeFileAtomic(torrentLocalPath, built.TorrentBytes, 0o644); err != nil {
+			return false, nil, fmt.Errorf("save cached torrent %s: %w", torrentLocalPath, err)
+		}
+
+		rec := state.MajorGroupRecord{
+			Major:            grp.Major,
+			TorrentName:      grp.TorrentName,
+			InfoHashV2:       built.InfoHashV2,
+			TorrentLocalPath: torrentLocalPath,
+			TorrentSHA256:    sha256SumHex(built.TorrentBytes),
+			PackedVersions:   targetVerIDs,
+			EntryURLs:        entryURLs,
+			PieceLength:      s.cfg.Packer.PieceLength,
+			ConfigDigest:     configDigest,
+		}
+		if err := s.store.UpdateMajorGroup(rec); err != nil {
+			return false, nil, fmt.Errorf("save major group state %s: %w", grp.Major, err)
+		}
+
+		log.Printf("[Packer] Built %s -> InfoHash v2: %s (%d files, %d entry manifests)",
+			built.Name, built.InfoHashV2, len(fileEntries), len(entryURLs))
+
+		majorArtifacts = append(majorArtifacts, protocol.TorrentArtifact{
+			Major:        grp.Major,
+			Name:         built.Name,
+			InfoHashV2:   built.InfoHashV2,
+			TorrentBytes: built.TorrentBytes,
+			EntryURLs:    entryURLs,
+		})
+		anyGroupRepacked = true
+	}
+
+	if err := s.store.PruneMajorGroups(activeMajors); err != nil {
+		log.Printf("[Packer] WARNING: failed to prune stale major groups: %v", err)
+	}
+	return anyGroupRepacked, majorArtifacts, nil
+}
+
+func targetVersionIDs(grp mojang.MajorVersionGroup) []string {
+	ids := make([]string, 0, len(grp.Versions))
+	for _, v := range grp.Versions {
+		ids = append(ids, v.ID)
+	}
+	return ids
 }
 
 // pruneStaleTorrents deletes `.torrent` objects in the shared `assets/torrents/` directory that are

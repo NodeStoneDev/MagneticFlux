@@ -1,0 +1,29 @@
+services:
+  magneticflux:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: magneticflux
+    restart: unless-stopped
+    # Token-only mode: config and S3 credentials are fetched from the Worker bootstrap endpoint
+    # and kept only in memory. No configs/ volume and no S3_* variables are needed.
+    command: ["-managed"]
+    environment:
+      - TZ=UTC
+      - MF_UID=${MF_UID:-100}
+      - MF_GID=${MF_GID:-101}
+      - MAGNETICFLUX_TOKEN=${MAGNETICFLUX_TOKEN:?set MAGNETICFLUX_TOKEN in .env}
+      - MAGNETICFLUX_CONTROL_PLANE_URL=${MAGNETICFLUX_CONTROL_PLANE_URL:-https://flux.nodest.one}
+    volumes:
+      - ${MF_HOST_DATA_DIR:-./data}:/app/data
+    # The image declares /app/configs as a VOLUME for local-config mode. In managed mode
+    # there is no config file at all, so keep that path ephemeral too.
+    tmpfs:
+      - /app/configs
+    # The built-in HTTP server is /healthz only; don't publish 8080 to the internet.
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s

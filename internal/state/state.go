@@ -288,6 +288,47 @@ func (s *Store) AdoptRevision(rev int64) error {
 	return s.saveLocked()
 }
 
+// AdoptPublishedRevision records a revision that the Worker control plane reports as already
+// published (for example by another provider machine, or by this provider before a restart).
+// It never lowers a local pending revision: an unfinished local attempt at revision N must keep
+// PublishPending set while the Worker still serves an older revision, so the next cycle retries.
+func (s *Store) AdoptPublishedRevision(rev int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if rev < 0 {
+		return fmt.Errorf("negative published revision %d", rev)
+	}
+	if rev > s.data.PublishedRevision {
+		s.data.PublishedRevision = rev
+	}
+	if s.data.PublishedRevision > s.data.Revision {
+		s.data.Revision = s.data.PublishedRevision
+	}
+	if s.data.PublishedRevision >= s.data.Revision && s.data.PublishPending {
+		s.data.PublishPending = false
+		s.data.LastPublishError = ""
+	}
+	return s.saveLocked()
+}
+
+// BeginControlPlaneRevision records the revision assigned by the Worker for the current
+// attempt. A lower number than the local state would roll clients back, so it is rejected.
+func (s *Store) BeginControlPlaneRevision(rev int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if rev <= 0 {
+		return fmt.Errorf("invalid assigned revision %d", rev)
+	}
+	if rev < s.data.Revision {
+		return fmt.Errorf("worker assigned revision %d but local state is already at revision %d: refusing to roll back", rev, s.data.Revision)
+	}
+	s.data.Revision = rev
+	s.data.PublishPending = true
+	s.data.LastPublishAttempt = time.Now().UTC().Format(time.RFC3339)
+	s.data.LastPublishError = ""
+	return s.saveLocked()
+}
+
 // PinnedSigningKey returns the public key recorded by the first successful publish.
 func (s *Store) PinnedSigningKey() string {
 	s.mu.Lock()

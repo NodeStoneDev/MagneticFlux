@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/NodeStoneDev/magneticflux/internal/packer"
+	"github.com/NodeStoneDev/magneticflux/internal/signer"
 )
 
 const (
@@ -32,6 +33,9 @@ const (
 
 	// MinPollInterval stops a "1s" poll interval from hammering Mojang and the state file.
 	MinPollInterval = 10 * time.Second
+	// DefaultControlPlaneRequestTimeout bounds one Worker API call when
+	// control_plane.request_timeout is omitted.
+	DefaultControlPlaneRequestTimeout = 2 * time.Minute
 	// MinRequestTimeout and MaxRequestTimeout bound a single upstream request.
 	MinRequestTimeout = time.Second
 	MaxRequestTimeout = 10 * time.Minute
@@ -46,13 +50,52 @@ const (
 var namespacePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
 
 type Config struct {
-	Server    ServerConfig    `json:"server"`
-	Storage   StorageConfig   `json:"storage"`
-	Protocols ProtocolsConfig `json:"protocols"`
-	Mojang    MojangConfig    `json:"mojang"`
-	Packer    PackerConfig    `json:"packer"`
-	Minisign  MinisignConfig  `json:"minisign"`
-	Buckets   []BucketConfig  `json:"buckets"`
+	Server       ServerConfig        `json:"server"`
+	Storage      StorageConfig       `json:"storage"`
+	Protocols    ProtocolsConfig     `json:"protocols"`
+	Mojang       MojangConfig        `json:"mojang"`
+	Packer       PackerConfig        `json:"packer"`
+	Minisign     MinisignConfig      `json:"minisign"`
+	Buckets      []BucketConfig      `json:"buckets"`
+	ControlPlane *ControlPlaneConfig `json:"control_plane,omitempty"`
+}
+
+// ControlPlaneConfig enables the "Worker control plane" mode. In this mode the provider
+// no longer signs or writes latest.json/.minisig itself; it asks the Worker for a lease and
+// signatures, uploads immutable objects (torrents and side objects) itself, and lets the
+// Worker publish the final pointers.
+type ControlPlaneConfig struct {
+	Enabled        bool   `json:"enabled"`
+	URL            string `json:"url"`             // Worker base URL, e.g. "https://flux.nodest.one"
+	TokenEnv       string `json:"token_env"`       // Environment variable holding the machine bearer token
+	PublicKey      string `json:"public_key"`      // Pinned Minisign public key returned by the Worker
+	RequestTimeout string `json:"request_timeout"` // Per-request timeout, e.g. "30s"; default 2m
+}
+
+// ControlPlaneEnabled reports whether the Worker control-plane mode is active. A missing block
+// and an explicit {"enabled": false} both keep the legacy local-signing behaviour.
+func (c *Config) ControlPlaneEnabled() bool {
+	return c != nil && c.ControlPlane != nil && c.ControlPlane.Enabled
+}
+
+// ParsedRequestTimeout returns the configured Worker request timeout, falling back to the
+// default for zero-value Configs. Validate rejects unparseable or non-positive values first.
+func (c *ControlPlaneConfig) ParsedRequestTimeout() time.Duration {
+	if c != nil && c.RequestTimeout != "" {
+		if d, err := time.ParseDuration(c.RequestTimeout); err == nil && d > 0 {
+			return d
+		}
+	}
+	return DefaultControlPlaneRequestTimeout
+}
+
+// ResolvedToken reads the bearer token from the configured environment variable. Validate
+// already requires the variable to be set so a missing or empty secret fails at startup.
+func (c *ControlPlaneConfig) ResolvedToken() string {
+	if c == nil || c.TokenEnv == "" {
+		return ""
+	}
+	return os.Getenv(c.TokenEnv)
 }
 
 type ServerConfig struct {
@@ -259,18 +302,30 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read config %q: %w", path, err)
 	}
+	cfg, err := DecodeJSON(raw, path)
+	if err != nil {
+		return nil, err
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("config %q: %w", path, err)
+	}
+	return cfg, nil
+}
+
+// DecodeJSON parses a JSON configuration into the built-in defaults and normalises nothing.
+// Callers that must merge values before validation (the Worker-managed bootstrap flow fills in
+// S3 credentials and safety-relevant identity fields) use DecodeJSON followed by Validate.
+// Unknown keys and trailing data are still rejected exactly as in Load.
+func DecodeJSON(raw []byte, source string) (*Config, error) {
 	cfg := DefaultConfig()
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(cfg); err != nil {
-		return nil, fmt.Errorf("parse config %q: %w", path, err)
+		return nil, fmt.Errorf("parse config %q: %w", source, err)
 	}
 	var trailing any
 	if err := dec.Decode(&trailing); err != io.EOF {
-		return nil, fmt.Errorf("parse config %q: unexpected trailing data after the top-level object", path)
-	}
-	if err := cfg.Validate(); err != nil {
-		return nil, fmt.Errorf("config %q: %w", path, err)
+		return nil, fmt.Errorf("parse config %q: unexpected trailing data after the top-level object", source)
 	}
 	return cfg, nil
 }
@@ -440,9 +495,52 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	// --- control plane ---
+	if c.ControlPlaneEnabled() {
+		c.ControlPlane.URL = strings.TrimRight(strings.TrimSpace(c.ControlPlane.URL), "/")
+		c.ControlPlane.TokenEnv = strings.TrimSpace(c.ControlPlane.TokenEnv)
+		c.ControlPlane.PublicKey = strings.TrimSpace(c.ControlPlane.PublicKey)
+		c.ControlPlane.RequestTimeout = strings.TrimSpace(c.ControlPlane.RequestTimeout)
+		if c.ControlPlane.URL == "" {
+			return errors.New("control_plane.url must be set")
+		}
+		u, err := url.Parse(c.ControlPlane.URL)
+		if err != nil {
+			return fmt.Errorf("control_plane.url %q is not a valid URL: %w", c.ControlPlane.URL, err)
+		}
+		if u.Scheme != "http" && u.Scheme != "https" {
+			return fmt.Errorf("control_plane.url %q must be an absolute http(s) URL", c.ControlPlane.URL)
+		}
+		if u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+			return fmt.Errorf("control_plane.url %q must be an origin URL without path, query, fragment or userinfo (e.g. \"https://flux.nodest.one\")", c.ControlPlane.URL)
+		}
+		if c.ControlPlane.TokenEnv == "" {
+			return errors.New("control_plane.token_env must name the environment variable holding the machine bearer token")
+		}
+		if os.Getenv(c.ControlPlane.TokenEnv) == "" {
+			return fmt.Errorf("control_plane.token_env %q is not set or empty; export the machine token before starting the provider", c.ControlPlane.TokenEnv)
+		}
+		if c.ControlPlane.RequestTimeout != "" {
+			d, err := time.ParseDuration(c.ControlPlane.RequestTimeout)
+			if err != nil || d <= 0 {
+				return fmt.Errorf("control_plane.request_timeout %q is not a positive duration (e.g. \"30s\", \"2m\")", c.ControlPlane.RequestTimeout)
+			}
+		}
+	}
+
 	// --- minisign ---
-	if strings.TrimSpace(c.Minisign.PrivateKeyPath) == "" {
-		return errors.New("minisign.private_key_path must be set")
+	c.Minisign.PrivateKeyPath = strings.TrimSpace(c.Minisign.PrivateKeyPath)
+	if c.ControlPlaneEnabled() {
+		if c.ControlPlane.PublicKey == "" {
+			return errors.New("control_plane.public_key must be set when control_plane.enabled is true: the provider verifies Worker signatures against it and pins it in state")
+		}
+		if _, err := signer.ParsePublicKey(c.ControlPlane.PublicKey); err != nil {
+			return fmt.Errorf("control_plane.public_key: %w", err)
+		}
+	} else {
+		if c.Minisign.PrivateKeyPath == "" {
+			return errors.New("minisign.private_key_path must be set")
+		}
 	}
 
 	// --- buckets ---
@@ -497,6 +595,9 @@ func (c *Config) Validate() error {
 		if !b.Enabled {
 			continue
 		}
+		if c.ControlPlaneEnabled() && b.Type == "local" {
+			return fmt.Errorf("bucket %q (type local) cannot be enabled in control_plane mode: the Worker publishes only S3/R2 pointers, so every enabled bucket must be S3-compatible", b.Name)
+		}
 		activeBuckets++
 		if b.PublicBaseURL == "" {
 			return fmt.Errorf("bucket %q has empty public_base_url", b.Name)
@@ -516,13 +617,16 @@ func (c *Config) Validate() error {
 	// the provider publishes successfully and every client gets a 404.
 	if c.Server.HTTPListen != "" {
 		if c.Server.HTTPServeDir == "" {
-			return errors.New("server.http_listen is set but server.http_serve_dir is empty")
+			if !c.ControlPlaneEnabled() {
+				return errors.New("server.http_listen is set but server.http_serve_dir is empty")
+			}
+		} else {
+			cleanServe := filepath.Clean(c.Server.HTTPServeDir)
+			if _, ok := localDirs[cleanServe]; !ok {
+				return fmt.Errorf("server.http_serve_dir %q is not the local_dir of any bucket: the built-in HTTP server would answer 404 for every published file", cleanServe)
+			}
+			c.Server.HTTPServeDir = cleanServe
 		}
-		cleanServe := filepath.Clean(c.Server.HTTPServeDir)
-		if _, ok := localDirs[cleanServe]; !ok {
-			return fmt.Errorf("server.http_serve_dir %q is not the local_dir of any bucket: the built-in HTTP server would answer 404 for every published file", cleanServe)
-		}
-		c.Server.HTTPServeDir = cleanServe
 	}
 	return nil
 }

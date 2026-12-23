@@ -106,18 +106,7 @@ func publishBucket(
 	defaultTrackers []string,
 	keyPair *signer.KeyPair,
 ) error {
-	trackers := defaultTrackers
-	if len(bp.Config.Trackers) > 0 {
-		trackers = bp.Config.Trackers
-	}
-
-	bucketOpts := protocol.BucketDeliveryOptions{
-		BucketName:    bp.Config.Name,
-		PublicBaseURL: bp.Config.PublicBaseURL,
-		ObjectPrefix:  bp.Config.Prefix,
-		Trackers:      trackers,
-		InlineTorrent: bp.Config.InlineTorrent,
-	}
+	bucketOpts := bucketDeliveryOptions(bp, defaultTrackers)
 
 	// Step 1: Upload / write all active .torrent files to the shared `assets/torrents/` directory.
 	// This happens once per bucket rather than once per protocol version: the key is the infohash,
@@ -127,11 +116,8 @@ func publishBucket(
 	// `ns-mirrors`, `url-list` and `creation date` live outside the info dictionary, so a torrent
 	// can keep its infohash while its bytes change, and an object left in the bucket would
 	// silently keep advertising the old trackers.
-	for _, mt := range buildCtx.MajorTorrents {
-		relTorrentPath := protocol.TorrentObjectPath(mt.InfoHashV2)
-		if err := bp.Storage.PutObject(ctx, relTorrentPath, mt.TorrentBytes, "application/x-bittorrent"); err != nil {
-			return fmt.Errorf("bucket %q put torrent %s: %w", bp.Config.Name, relTorrentPath, err)
-		}
+	if err := uploadTorrentObjects(ctx, buildCtx, bp); err != nil {
+		return err
 	}
 
 	for _, vb := range builders {
@@ -140,30 +126,8 @@ func publishBucket(
 		// be readable in the bucket before the manifest that points at them, otherwise a client
 		// that reads the new revision resolves the `nsci` pointer to a 404 and falls back to
 		// direct HTTPS for every single entry in it.
-		sideObjects, err := vb.SideObjects(buildCtx)
-		if err != nil {
-			return fmt.Errorf("bucket %q (%s) build side objects: %w", bp.Config.Name, vb.VersionDir(), err)
-		}
-		for _, so := range sideObjects {
-			if so.RelativePath == "" || len(so.Content) == 0 {
-				return fmt.Errorf("bucket %q (%s) produced an empty side object", bp.Config.Name, vb.VersionDir())
-			}
-			// A side object is named after the hash of its own bytes, so if it is already in the
-			// bucket it is already correct; re-uploading it every revision would be pure waste.
-			exists, existsErr := bp.Storage.Exists(ctx, so.RelativePath)
-			if existsErr != nil {
-				return fmt.Errorf("bucket %q (%s) stat side object %s: %w", bp.Config.Name, vb.VersionDir(), so.RelativePath, existsErr)
-			}
-			if exists {
-				continue
-			}
-			contentType := so.ContentType
-			if contentType == "" {
-				contentType = "application/octet-stream"
-			}
-			if err := bp.Storage.PutObject(ctx, so.RelativePath, so.Content, contentType); err != nil {
-				return fmt.Errorf("bucket %q (%s) put side object %s: %w", bp.Config.Name, vb.VersionDir(), so.RelativePath, err)
-			}
+		if err := uploadSideObjects(ctx, buildCtx, vb, bp); err != nil {
+			return err
 		}
 
 		// Step 3: Render bucket-specific latest.json for this protocol version
@@ -173,15 +137,8 @@ func publishBucket(
 		}
 
 		// Step 4: Sign this bucket's specific latest.json with Minisign
-		untrustedComment := fmt.Sprintf("signature from %s for bucket %s (%s)", buildCtx.GeneratedBy, bp.Config.Name, vb.FileType())
-		trustedComment := fmt.Sprintf(
-			"namespace:%s revision:%d date:%s protocol:%s bucket:%s",
-			buildCtx.Namespace,
-			buildCtx.Revision,
-			buildCtx.GenerateDate.UTC().Format("2006-01-02T15:04:05Z"),
-			vb.VersionDir(),
-			bp.Config.Name,
-		)
+		untrustedComment := untrustedCommentFor(buildCtx, bp.Config.Name, vb)
+		trustedComment := trustedCommentFor(buildCtx, bp.Config.Name, vb)
 		minisigBytes, err := keyPair.Sign(nsclBytes, untrustedComment, trustedComment)
 		if err != nil {
 			return fmt.Errorf("bucket %q (%s) sign nscl: %w", bp.Config.Name, vb.VersionDir(), err)
@@ -191,7 +148,7 @@ func publishBucket(
 		// client that reads the new manifest before the signature arrives can retry, whereas a
 		// signature that never arrives at all is a permanent break.
 		nsclRelPath := vb.NSCLRelativePath(buildCtx.Namespace)
-		minisigRelPath := nsclRelPath + ".minisig"
+		minisigRelPath := MinisigPath(nsclRelPath, vb.VersionDir(), buildCtx.Revision)
 
 		if err := bp.Storage.PutObject(ctx, nsclRelPath, nsclBytes, "application/json; charset=utf-8"); err != nil {
 			return fmt.Errorf("bucket %q (%s) put %s: %w", bp.Config.Name, vb.VersionDir(), nsclRelPath, err)
