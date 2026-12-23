@@ -201,7 +201,7 @@ func (s *ProviderService) syncControlPlane(ctx context.Context, forcePublish boo
 		hbErr := hb.Error()
 		var err error
 		if hbErr != nil {
-			err = fmt.Errorf("%s: %w; lease heartbeat: %v", prefix, cause, hbErr)
+			err = fmt.Errorf("%s: %w; lease heartbeat: %w", prefix, cause, hbErr)
 		} else {
 			err = fmt.Errorf("%s: %w", prefix, cause)
 		}

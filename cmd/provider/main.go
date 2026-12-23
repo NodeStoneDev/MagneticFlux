@@ -350,7 +350,7 @@ func runManaged(once, forcePublish, keyCheck bool) error {
 	}
 	if err := preflight.Verify(requiredWritablePaths(cfg)); err != nil {
 		mgr.Clear()
-		return fmt.Errorf("insufficient filesystem permissions:\n%v", err)
+		return fmt.Errorf("insufficient filesystem permissions:\n%w", err)
 	}
 
 	if once {
@@ -379,8 +379,6 @@ func runManaged(once, forcePublish, keyCheck bool) error {
 		return err
 	}
 	defer shutdownHTTPServer(httpSrv)
-	// Do not keep an extra live reference to the credential-bearing config in main.
-	cfg = nil
 
 	handleSyncError := func(err error, force bool) error {
 		if err == nil {
