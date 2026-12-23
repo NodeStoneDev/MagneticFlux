@@ -378,9 +378,9 @@ func (c *Config) Validate() error {
 	}
 	for _, p := range c.Protocols.Enabled {
 		switch strings.TrimSpace(p) {
-		case "v010", "v011":
+		case "v010", "v011", "v012":
 		default:
-			return fmt.Errorf("protocols.enabled contains unsupported protocol %q (implemented: \"v010\", \"v011\")", p)
+			return fmt.Errorf("protocols.enabled contains unsupported protocol %q (implemented: \"v010\", \"v011\", \"v012\")", p)
 		}
 	}
 
@@ -483,9 +483,19 @@ func (c *Config) Validate() error {
 		if strings.TrimSpace(host) == "" {
 			return errors.New("packer.ns_mirrors contains an empty host key")
 		}
+		if host != strings.ToLower(host) {
+			return fmt.Errorf("packer.ns_mirrors host %q must be lowercase: file-tree host directories are normalized lowercase and must match exactly", host)
+		}
 		for i, m := range mirrors {
 			if err := validateHTTPURL(fmt.Sprintf("packer.ns_mirrors[%q][%d]", host, i), m); err != nil {
 				return err
+			}
+			if strings.HasSuffix(m, "/") {
+				return fmt.Errorf("packer.ns_mirrors[%q][%d] %q must not end with \"/\": mirror base URLs are concatenated as base + \"/\" + subpath", host, i, m)
+			}
+			u, _ := url.Parse(m)
+			if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+				return fmt.Errorf("packer.ns_mirrors[%q][%d] %q must not carry userinfo, query or fragment", host, i, m)
 			}
 		}
 	}

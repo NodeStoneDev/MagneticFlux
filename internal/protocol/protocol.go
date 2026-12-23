@@ -37,6 +37,18 @@ type BuildContext struct {
 	GenerateDate  time.Time
 	RawFiles      []RawFileArtifact
 	MajorTorrents []TorrentArtifact
+	// WebSeedMirrors is the host -> mount table published as `web_seed_mirrors` by v0.12.
+	// Older protocol versions ignore it. The host keys are the first-level file-tree
+	// directories; each mount replaces a URL prefix (`from`) with WebSeed base URLs (`to`).
+	WebSeedMirrors map[string][]WebSeedMirror
+}
+
+// WebSeedMirror is one `web_seed_mirrors[host]` mount record. From is optional and defaults to
+// the empty string; To is required (but may be empty); Note is optional.
+type WebSeedMirror struct {
+	From string   `json:"from,omitempty"`
+	To   []string `json:"to"`
+	Note string   `json:"note,omitempty"`
 }
 
 // BucketDeliveryOptions captures bucket-specific URL and delivery parameters.

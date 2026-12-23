@@ -22,6 +22,7 @@ import (
 	"github.com/NodeStoneDev/magneticflux/internal/protocol"
 	_ "github.com/NodeStoneDev/magneticflux/internal/protocol/v010"
 	_ "github.com/NodeStoneDev/magneticflux/internal/protocol/v011"
+	_ "github.com/NodeStoneDev/magneticflux/internal/protocol/v012"
 	"github.com/NodeStoneDev/magneticflux/internal/publisher"
 	"github.com/NodeStoneDev/magneticflux/internal/signer"
 	"github.com/NodeStoneDev/magneticflux/internal/state"
@@ -269,7 +270,8 @@ func (s *ProviderService) SyncOnce(ctx context.Context, forcePublish bool) (bool
 				Content:       cycle.ManifestBytes,
 			},
 		},
-		MajorTorrents: majorArtifacts,
+		MajorTorrents:  majorArtifacts,
+		WebSeedMirrors: s.webSeedMirrors(),
 	}
 
 	log.Printf("[Publisher] Publishing revision %d across %d protocol(s) and %d bucket(s) ...",
@@ -393,7 +395,7 @@ func (s *ProviderService) packMajorGroups(ctx context.Context, groups []mojang.M
 		var entryURLs []string
 
 		for _, it := range items {
-			merkleRes, err := s.store.GetOrComputeFileMerkle(it.RelKey, it.LocalPath, s.cfg.Packer.PieceLength)
+			merkleRes, err := s.store.GetOrComputeFileMerkle(it.RelKey, it.LocalPath, s.cfg.Packer.PieceLength, s.packPolicy())
 			if err != nil {
 				return false, nil, fmt.Errorf("compute merkle for %s: %w", it.LocalPath, err)
 			}
@@ -410,6 +412,7 @@ func (s *ProviderService) packMajorGroups(ctx context.Context, groups []mojang.M
 		built, err := packer.BuildTorrent(packer.TorrentOptions{
 			Name:         grp.TorrentName,
 			PieceLength:  s.cfg.Packer.PieceLength,
+			Policy:       s.packPolicy(),
 			CreatedBy:    s.cfg.Packer.CreatedBy,
 			CreationDate: time.Now().UTC().Unix(),
 			NSSchemes:    s.cfg.Packer.NSSchemes,
@@ -515,6 +518,7 @@ func (s *ProviderService) pruneStaleTorrents(buildCtx *protocol.BuildContext) {
 func (s *ProviderService) packerConfigDigest() string {
 	payload := struct {
 		PieceLength int      `json:"piece_length"`
+		Policy      string   `json:"policy,omitempty"`
 		CreatedBy   string   `json:"created_by"`
 		NSSchemes   []string `json:"ns_schemes"`
 		Trackers    []string `json:"trackers"`
@@ -522,6 +526,7 @@ func (s *ProviderService) packerConfigDigest() string {
 		NSMirrors   any      `json:"ns_mirrors"`
 	}{
 		PieceLength: s.cfg.Packer.PieceLength,
+		Policy:      s.packPolicy(),
 		CreatedBy:   s.cfg.Packer.CreatedBy,
 		NSSchemes:   s.cfg.Packer.NSSchemes,
 		Trackers:    s.cfg.Packer.Trackers,
@@ -538,6 +543,35 @@ func (s *ProviderService) packerConfigDigest() string {
 // Health reports the publishing state for the /healthz endpoint.
 func (s *ProviderService) Health() state.HealthSnapshot {
 	return s.store.Health()
+}
+
+// packPolicy activates deterministic packaging as soon as v0.12 is enabled: v0.12 manifests
+// advertise torrents built under ncp-pack-policy/1, and a deployment that also serves v0.10/v0.11
+// shares those same torrent objects across all protocol versions.
+func (s *ProviderService) packPolicy() string {
+	for _, vb := range s.builders {
+		if vb.VersionDir() == "v012" {
+			return packer.PolicyNCPPackV1
+		}
+	}
+	return ""
+}
+
+// webSeedMirrors converts the configured legacy host -> URL-prefix table into the mount table
+// carried by v0.12 manifests. Older builders ignore the field.
+func (s *ProviderService) webSeedMirrors() map[string][]protocol.WebSeedMirror {
+	if len(s.cfg.Packer.NSMirrors) == 0 {
+		return nil
+	}
+	out := make(map[string][]protocol.WebSeedMirror, len(s.cfg.Packer.NSMirrors))
+	for host, urls := range s.cfg.Packer.NSMirrors {
+		// The legacy table is host -> URL prefixes: all prefixes cover the whole subpath, so
+		// they become one mount with from omitted ("") and every prefix in its `to` list.
+		to := make([]string, 0, len(urls))
+		to = append(to, urls...)
+		out[host] = []protocol.WebSeedMirror{{To: to}}
+	}
+	return out
 }
 
 // isValidTorrentBytes is a cheap sanity check on a cached torrent before it is re-published: a

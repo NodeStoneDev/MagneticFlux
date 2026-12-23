@@ -41,11 +41,22 @@ func untrustedCommentFor(buildCtx *protocol.BuildContext, bucketName string, vb 
 }
 
 func trustedCommentFor(buildCtx *protocol.BuildContext, bucketName string, vb protocol.VersionBuilder) string {
+	date := buildCtx.GenerateDate.UTC().Format("2006-01-02T15:04:05Z")
+	if vb.VersionDir() == "v012" {
+		// v0.12 pins the recommended form: the namespace, revision and generation date are all
+		// part of the signed trusted comment, and nothing deployment-specific leaks into it.
+		return fmt.Sprintf(
+			"namespace:%s revision:%d date:%s",
+			buildCtx.Namespace,
+			buildCtx.Revision,
+			date,
+		)
+	}
 	return fmt.Sprintf(
 		"namespace:%s revision:%d date:%s protocol:%s bucket:%s",
 		buildCtx.Namespace,
 		buildCtx.Revision,
-		buildCtx.GenerateDate.UTC().Format("2006-01-02T15:04:05Z"),
+		date,
 		vb.VersionDir(),
 		bucketName,
 	)

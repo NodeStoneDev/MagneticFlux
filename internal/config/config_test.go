@@ -189,17 +189,17 @@ func TestValidateRejectsBadNamespace(t *testing.T) {
 }
 
 func TestValidateRejectsUnsupportedProtocol(t *testing.T) {
-	body := strings.Replace(validConfigJSON, `"mojang": {`, `"protocols": {"enabled": ["v012"]}, "mojang": {`, 1)
+	body := strings.Replace(validConfigJSON, `"mojang": {`, `"protocols": {"enabled": ["v013"]}, "mojang": {`, 1)
 	_, err := Load(writeConfig(t, body))
-	if err == nil || !strings.Contains(err.Error(), "v012") {
+	if err == nil || !strings.Contains(err.Error(), "v013") {
 		t.Fatalf("expected an unsupported-protocol error, got: %v", err)
 	}
 }
 
-// Both implemented protocol versions are selectable, and an empty list still defaults to the
+// All implemented protocol versions are selectable, and an empty list still defaults to the
 // current one rather than failing.
 func TestValidateAcceptsImplementedProtocols(t *testing.T) {
-	for _, protocols := range [][]string{{"v010"}, {"v011"}, {"v010", "v011"}} {
+	for _, protocols := range [][]string{{"v010"}, {"v011"}, {"v012"}, {"v010", "v011", "v012"}} {
 		quoted, err := json.Marshal(protocols)
 		if err != nil {
 			t.Fatalf("marshal %v: %v", protocols, err)
