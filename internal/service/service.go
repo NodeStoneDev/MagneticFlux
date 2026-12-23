@@ -119,6 +119,12 @@ func NewProviderService(cfg *config.Config) (*ProviderService, error) {
 		builders:  builders,
 		buckets:   buckets,
 	}
+	// The v0.12 protocol activates ncp-pack-policy/1, including its input-closure and
+	// content-deduplication rules. Legacy-only deployments keep the engine's historical
+	// first-wins closure so their torrents stay byte-identical.
+	if svc.packPolicy() != "" {
+		engine.SetDeterministicClosure(true)
+	}
 
 	// state.json is the only record of the revision this provider has reached. If it is lost or
 	// restored from an old backup while the buckets still serve revision N, starting again at 1
@@ -404,10 +410,17 @@ func (s *ProviderService) packMajorGroups(ctx context.Context, groups []mojang.M
 				Merkle:   *merkleRes,
 			})
 			if it.IsEntryFile {
-				entryURLs = append(entryURLs, it.NormalizedURL)
+				if s.packPolicy() != "" && len(it.EntryURLs) > 0 {
+					entryURLs = append(entryURLs, it.EntryURLs...)
+				} else {
+					entryURLs = append(entryURLs, it.NormalizedURL)
+				}
 			}
 		}
 		sort.Strings(entryURLs)
+		if s.packPolicy() != "" {
+			entryURLs = dedupeSortedStrings(entryURLs)
+		}
 
 		built, err := packer.BuildTorrent(packer.TorrentOptions{
 			Name:         grp.TorrentName,
@@ -472,6 +485,21 @@ func targetVersionIDs(grp mojang.MajorVersionGroup) []string {
 	return ids
 }
 
+// dedupeSortedStrings collapses adjacent duplicates in an already-sorted slice while preserving
+// order. Deterministic packaging uses it after folding duplicate entry URLs onto one leaf.
+func dedupeSortedStrings(values []string) []string {
+	if len(values) < 2 {
+		return values
+	}
+	out := values[:1]
+	for _, value := range values[1:] {
+		if value != out[len(out)-1] {
+			out = append(out, value)
+		}
+	}
+	return out
+}
+
 // pruneStaleTorrents deletes `.torrent` objects in the shared `assets/torrents/` directory that are
 // not referenced by the manifest just published. It only ever touches that directory.
 //
@@ -519,6 +547,7 @@ func (s *ProviderService) packerConfigDigest() string {
 	payload := struct {
 		PieceLength int      `json:"piece_length"`
 		Policy      string   `json:"policy,omitempty"`
+		Closure     string   `json:"closure,omitempty"`
 		CreatedBy   string   `json:"created_by"`
 		NSSchemes   []string `json:"ns_schemes"`
 		Trackers    []string `json:"trackers"`
@@ -527,6 +556,7 @@ func (s *ProviderService) packerConfigDigest() string {
 	}{
 		PieceLength: s.cfg.Packer.PieceLength,
 		Policy:      s.packPolicy(),
+		Closure:     s.deterministicClosureRevision(),
 		CreatedBy:   s.cfg.Packer.CreatedBy,
 		NSSchemes:   s.cfg.Packer.NSSchemes,
 		Trackers:    s.cfg.Packer.Trackers,
@@ -538,6 +568,18 @@ func (s *ProviderService) packerConfigDigest() string {
 		return ""
 	}
 	return sha256SumHex(raw)
+}
+
+// deterministicClosureRevision forces a one-time repack when the deterministic input-closure
+// rules change. Older v0.12 runs used first-wins closure and no logging file, so reusing their
+// state cache would publish a non-conforming torrent. Legacy v0.10/v0.11 digests omit the field.
+const deterministicClosureRevision = "v012-logging-sha1-dedupe-min-sha1"
+
+func (s *ProviderService) deterministicClosureRevision() string {
+	if s.packPolicy() == "" {
+		return ""
+	}
+	return deterministicClosureRevision
 }
 
 // Health reports the publishing state for the /healthz endpoint.

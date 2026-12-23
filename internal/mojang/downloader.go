@@ -49,6 +49,11 @@ type DownloadItem struct {
 	ExpectedSHA1  string   // Optional 40-char hex SHA-1 from Mojang metadata
 	ExpectedSize  int64    // Optional expected byte size (>0 if known)
 	IsEntryFile   bool     // True if this file is <version>.json or <asset_index>.json (included in nsci.raw_kv)
+	// EntryURLs is populated in deterministic packaging mode and carries every entry-file URL
+	// (for example a version JSON or asset index) that resolves to this item's content. Keeping
+	// the URLs on the surviving content-addressed leaf lets nsci.raw_kv keep all entries even
+	// when two entry files with identical bytes are folded into one file-tree leaf.
+	EntryURLs []string
 }
 
 // VersionPackageJSON represents the fields of Mojang's `<version>.json` needed for full client packaging.
@@ -68,6 +73,16 @@ type VersionPackageJSON struct {
 			URL  string `json:"url"`
 		} `json:"client"`
 	} `json:"downloads"`
+	Logging struct {
+		Client struct {
+			File struct {
+				ID   string `json:"id"`
+				SHA1 string `json:"sha1"`
+				Size int64  `json:"size"`
+				URL  string `json:"url"`
+			} `json:"file"`
+		} `json:"client"`
+	} `json:"logging"`
 	Libraries []struct {
 		Name      string `json:"name"`
 		Downloads struct {
@@ -120,6 +135,9 @@ type Engine struct {
 	// allowPrivateEgress disables the public-address check. It exists only so that tests can
 	// reach loopback httptest servers; production code must never enable it.
 	allowPrivateEgress atomic.Bool
+	// deterministicClosure enables the ncp-pack-policy/1 input-closure rules. It is false for
+	// legacy (v0.10/v0.11) packaging so that those torrents remain byte-identical.
+	deterministicClosure bool
 }
 
 func NewEngine(cacheDir string, concurrency int, timeout time.Duration, maxFilesPerVer int) *Engine {
@@ -222,6 +240,22 @@ func (e *Engine) SetAllowPrivateEgress(allow bool) {
 
 func (e *Engine) SetAssetsBaseURL(baseURL string) {
 	e.assetsBaseURL = strings.TrimRight(baseURL, "/")
+}
+
+// SetDeterministicClosure enables the deterministic ncp-pack-policy/1 input closure and
+// deduplication rules. Callers enable it only when the v0.12 protocol (and therefore the
+// deterministic packaging policy) is active. The legacy v0.10/v0.11 path must leave it off.
+//
+// Deterministic closure rules:
+//   - logging.client.file is part of the closure when its URL is present;
+//   - entries with an empty/missing URL are outside the closure;
+//   - the same normalized URL/path is included once;
+//   - when two entries map to the same path with different SHA-1 values, the lexicographically
+//     smallest SHA-1 wins;
+//   - files whose actual content has the same SHA-1 are folded into one leaf, keeping the
+//     lexicographically smallest RelKey as the survivor.
+func (e *Engine) SetDeterministicClosure(enabled bool) {
+	e.deterministicClosure = enabled
 }
 
 // FetchRaw downloads a URL in memory (used for version_manifest_v2.json).
@@ -547,8 +581,36 @@ func isLocalFileValid(localPath, expectedSHA1 string, expectedSize int64) bool {
 // and returns the deduplicated list of DownloadItems sorted by RelKey.
 func (e *Engine) ResolveAndDownloadMajorGroup(ctx context.Context, group MajorVersionGroup) ([]*DownloadItem, error) {
 	itemsByRelKey := make(map[string]*DownloadItem)
+	deterministic := e.deterministicClosure
+	// maxFilesPerVer is a testing safety cap for legacy resolution. Deterministic packaging
+	// requires the complete §2 closure, so it never truncates libraries or asset objects.
+	maxFiles := e.maxFilesPerVer
+	if deterministic {
+		maxFiles = 0
+	}
 
 	addItem := func(item *DownloadItem) {
+		if deterministic {
+			if item.IsEntryFile {
+				item.EntryURLs = mergeURLs(item.EntryURLs, []string{item.NormalizedURL})
+			}
+			existing, ok := itemsByRelKey[item.RelKey]
+			if !ok {
+				itemsByRelKey[item.RelKey] = item
+				return
+			}
+			// Same file-tree path: the deterministic policy picks the lexicographically smallest
+			// SHA-1 hex. A known digest is preferred over a missing one; if both are missing,
+			// the lexicographically smaller normalized URL provides the tie-break.
+			winner := existing
+			if deterministicItemPreferred(item, existing) {
+				winner = item
+			}
+			winner.IsEntryFile = existing.IsEntryFile || item.IsEntryFile
+			winner.EntryURLs = mergeURLs(existing.EntryURLs, item.EntryURLs)
+			itemsByRelKey[item.RelKey] = winner
+			return
+		}
 		if existing, ok := itemsByRelKey[item.RelKey]; ok {
 			if item.IsEntryFile {
 				existing.IsEntryFile = true
@@ -611,7 +673,7 @@ func (e *Engine) ResolveAndDownloadMajorGroup(ctx context.Context, group MajorVe
 				if len(obj.Hash) < 2 {
 					continue
 				}
-				if e.maxFilesPerVer > 0 && fileCount >= e.maxFilesPerVer {
+				if maxFiles > 0 && fileCount >= maxFiles {
 					break
 				}
 				objURL := fmt.Sprintf("%s/%s/%s", e.assetsBaseURL, obj.Hash[:2], obj.Hash)
@@ -638,10 +700,26 @@ func (e *Engine) ResolveAndDownloadMajorGroup(ctx context.Context, group MajorVe
 			addItem(clientItem)
 		}
 
+		// 3b. Add `logging.client.file`. The server jar is intentionally not part of the closure;
+		// the deterministic packaging policy includes only the client logging configuration when
+		// the version JSON provides a URL.
+		if deterministic && verPkg.Logging.Client.File.URL != "" {
+			loggingItem, err := e.BuildDownloadItem(
+				verPkg.Logging.Client.File.URL,
+				verPkg.Logging.Client.File.SHA1,
+				verPkg.Logging.Client.File.Size,
+				false,
+			)
+			if err != nil {
+				return nil, fmt.Errorf("build logging file item for %s: %w", verEntry.ID, err)
+			}
+			addItem(loggingItem)
+		}
+
 		// 4. Add `libraries` (artifacts and classifiers)
 		libCount := 0
 		for _, lib := range verPkg.Libraries {
-			if e.maxFilesPerVer > 0 && libCount >= e.maxFilesPerVer {
+			if maxFiles > 0 && libCount >= maxFiles {
 				break
 			}
 			if art := lib.Downloads.Artifact; art != nil && art.URL != "" {
@@ -663,7 +741,7 @@ func (e *Engine) ResolveAndDownloadMajorGroup(ctx context.Context, group MajorVe
 					if cls.URL == "" {
 						continue
 					}
-					if e.maxFilesPerVer > 0 && libCount >= e.maxFilesPerVer {
+					if maxFiles > 0 && libCount >= maxFiles {
 						break
 					}
 					clsItem, err := e.BuildDownloadItem(cls.URL, cls.SHA1, cls.Size, false)
@@ -691,7 +769,110 @@ func (e *Engine) ResolveAndDownloadMajorGroup(ctx context.Context, group MajorVe
 		return nil, err
 	}
 
+	if deterministic {
+		deduped, err := dedupeItemsByContentSHA1(allItems)
+		if err != nil {
+			return nil, err
+		}
+		allItems = deduped
+	}
+
 	return allItems, nil
+}
+
+// deterministicItemPreferred reports whether candidate should replace existing for the same
+// file-tree path under ncp-pack-policy/1. The smallest SHA-1 hex wins; a missing SHA-1 loses to
+// a known one, and two missing digests are ordered by normalized URL so the result does not
+// depend on manifest iteration order.
+func deterministicItemPreferred(candidate, existing *DownloadItem) bool {
+	cSHA, eSHA := candidate.ExpectedSHA1, existing.ExpectedSHA1
+	switch {
+	case cSHA == eSHA:
+		return candidate.NormalizedURL < existing.NormalizedURL
+	case cSHA == "":
+		return false
+	case eSHA == "":
+		return true
+	default:
+		return cSHA < eSHA
+	}
+}
+
+// dedupeItemsByContentSHA1 folds files with identical content into one file-tree leaf. The
+// survivor is chosen by the lexicographically smallest RelKey; entry-file URLs from every folded
+// item are retained so nsci.raw_kv still maps each version/asset-index URL to the torrent.
+func dedupeItemsByContentSHA1(items []*DownloadItem) ([]*DownloadItem, error) {
+	bySHA1 := make(map[string]*DownloadItem, len(items))
+	for _, item := range items {
+		sum := item.ExpectedSHA1
+		if sum == "" {
+			computed, err := fileSHA1(item.LocalPath)
+			if err != nil {
+				return nil, fmt.Errorf("compute sha1 for %s: %w", item.LocalPath, err)
+			}
+			sum = computed
+		}
+		existing, ok := bySHA1[sum]
+		if !ok {
+			bySHA1[sum] = item
+			continue
+		}
+		winner, loser := existing, item
+		if item.RelKey < existing.RelKey {
+			winner, loser = item, existing
+		}
+		winner.IsEntryFile = winner.IsEntryFile || loser.IsEntryFile
+		winner.EntryURLs = mergeURLs(winner.EntryURLs, loser.EntryURLs)
+		if winner.ExpectedSHA1 == "" {
+			winner.ExpectedSHA1 = sum
+		}
+		bySHA1[sum] = winner
+	}
+
+	out := make([]*DownloadItem, 0, len(bySHA1))
+	for _, item := range bySHA1 {
+		out = append(out, item)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].RelKey < out[j].RelKey
+	})
+	return out, nil
+}
+
+func fileSHA1(localPath string) (string, error) {
+	f, err := os.Open(localPath)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha1.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// mergeURLs returns the union of URL slices in sorted order without duplicates.
+func mergeURLs(a, b []string) []string {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(a)+len(b))
+	out := make([]string, 0, len(a)+len(b))
+	for _, urls := range [][]string{a, b} {
+		for _, u := range urls {
+			if u == "" {
+				continue
+			}
+			if _, ok := seen[u]; ok {
+				continue
+			}
+			seen[u] = struct{}{}
+			out = append(out, u)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 func (e *Engine) downloadBatch(ctx context.Context, items []*DownloadItem) error {
