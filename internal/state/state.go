@@ -38,7 +38,8 @@ type CachedFileMerkle struct {
 	Size         int64  `json:"size"`
 	ModTimeUnix  int64  `json:"mod_time_unix"` // UnixNano, despite the historical field name
 	PieceLength  int    `json:"piece_length"`
-	SampleDigest string `json:"sample_digest"` // SHA-256 over size + head + tail, a cheap content probe
+	Policy       string `json:"policy,omitempty"` // empty for legacy BEP-52 leaves, PolicyNCPPackV1 for zero-padded leaves
+	SampleDigest string `json:"sample_digest"`    // SHA-256 over size + head + tail, a cheap content probe
 	PiecesRoot   []byte `json:"pieces_root"`
 	PieceLayers  []byte `json:"piece_layers"`
 }
@@ -489,7 +490,11 @@ func sampleDigest(path string, size int64) (string, error) {
 
 // GetOrComputeFileMerkle checks if a local file's Merkle hashes are already cached for the given
 // size, mtime, sample digest and pieceLength; if not, it computes and caches them.
-func (s *Store) GetOrComputeFileMerkle(relKey, fullPath string, pieceLength int) (*packer.FileMerkleResult, error) {
+func (s *Store) GetOrComputeFileMerkle(relKey, fullPath string, pieceLength int, policies ...string) (*packer.FileMerkleResult, error) {
+	policy := ""
+	if len(policies) > 0 {
+		policy = policies[0]
+	}
 	st, err := os.Stat(fullPath)
 	if err != nil {
 		return nil, err
@@ -499,7 +504,7 @@ func (s *Store) GetOrComputeFileMerkle(relKey, fullPath string, pieceLength int)
 	cached, ok := s.data.MerkleCache[relKey]
 	s.mu.Unlock()
 
-	if ok && cached.Size == st.Size() && cached.ModTimeUnix == st.ModTime().UnixNano() && cached.PieceLength == pieceLength {
+	if ok && cached.Size == st.Size() && cached.ModTimeUnix == st.ModTime().UnixNano() && cached.PieceLength == pieceLength && cached.Policy == policy {
 		// Even with a matching size and mtime the content may have been replaced, so compare a
 		// cheap content probe before trusting the cached Merkle root.
 		if cached.SampleDigest == "" {
@@ -522,7 +527,7 @@ func (s *Store) GetOrComputeFileMerkle(relKey, fullPath string, pieceLength int)
 		}, nil
 	}
 
-	res, err := packer.ComputeFileMerkleFromPath(fullPath, pieceLength)
+	res, err := packer.ComputeFileMerkleFromPathForPolicy(fullPath, pieceLength, policy)
 	if err != nil {
 		return nil, err
 	}
@@ -536,6 +541,7 @@ func (s *Store) GetOrComputeFileMerkle(relKey, fullPath string, pieceLength int)
 		Size:         res.Length,
 		ModTimeUnix:  st.ModTime().UnixNano(),
 		PieceLength:  pieceLength,
+		Policy:       policy,
 		SampleDigest: digest,
 		PiecesRoot:   res.PiecesRoot,
 		PieceLayers:  res.PieceLayers,

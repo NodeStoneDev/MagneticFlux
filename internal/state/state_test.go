@@ -236,3 +236,37 @@ func TestGetOrComputeFileMerkleRecomputesOnPieceLengthChange(t *testing.T) {
 		t.Fatalf("piece layers identical across piece lengths (%d bytes): cache was not invalidated", len(big.PieceLayers))
 	}
 }
+
+// The Merkle cache must distinguish the legacy BEP-52 leaf form from the deterministic policy's
+// zero-padded final block; otherwise switching a deployment to v0.12 would reuse the old roots.
+func TestGetOrComputeFileMerkleRecomputesOnPolicyChange(t *testing.T) {
+	dir := t.TempDir()
+	blob := []byte("hello\n")
+	fp := filepath.Join(dir, "blob.bin")
+	if err := os.WriteFile(fp, blob, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s, err := LoadStore(filepath.Join(dir, "state.json"))
+	if err != nil {
+		t.Fatalf("LoadStore: %v", err)
+	}
+
+	legacyDefault, err := s.GetOrComputeFileMerkle("host/blob.bin", fp, 16384)
+	if err != nil {
+		t.Fatalf("legacy compute: %v", err)
+	}
+	legacyExplicit, err := s.GetOrComputeFileMerkle("host/blob.bin", fp, 16384, "")
+	if err != nil {
+		t.Fatalf("legacy explicit compute: %v", err)
+	}
+	if string(legacyDefault.PiecesRoot) != string(legacyExplicit.PiecesRoot) {
+		t.Fatal("default and explicit legacy policy disagree")
+	}
+	padded, err := s.GetOrComputeFileMerkle("host/blob.bin", fp, 16384, "ncp-pack-policy/1")
+	if err != nil {
+		t.Fatalf("padded compute: %v", err)
+	}
+	if string(padded.PiecesRoot) == string(legacyDefault.PiecesRoot) {
+		t.Fatal("policy change did not invalidate the Merkle cache")
+	}
+}

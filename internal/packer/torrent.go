@@ -12,6 +12,13 @@ import (
 // (see writeBencode), so a pathologically deep path is a stack overflow, not a bad torrent.
 const maxPathDepth = 64
 
+// PolicyNCPPackV1 is the deterministic packaging policy identifier defined by NCP v0.12.
+// An empty Policy string keeps the historical, non-deterministic packer behaviour used by
+// v0.10/v0.11 deployments.
+const PolicyNCPPackV1 = "ncp-pack-policy/1"
+
+const deterministicTracker = "https://tracker.nodest.one/announce"
+
 // isFileNode reports whether a file tree node is a BEP-52 file node, i.e. it carries the empty
 // string key pointing at {"length": ...}. Such a node must never also hold child keys.
 func isFileNode(node map[string]any) bool {
@@ -65,6 +72,7 @@ type FileEntry struct {
 type TorrentOptions struct {
 	Name         string              // e.g. "minecraft-1.21-full"
 	PieceLength  int                 // power of 2 >= 16384, e.g. 16384 or 262144
+	Policy       string              // empty for legacy bytes, or PolicyNCPPackV1 for deterministic v0.12 bytes
 	CreatedBy    string              // default "NodeStone Packer v2"
 	CreationDate int64               // unix timestamp
 	NSSchemes    []string            // e.g. ["https://"]
@@ -95,14 +103,31 @@ func BuildTorrent(opts TorrentOptions) (*BuiltTorrent, error) {
 	if len(opts.Files) == 0 {
 		return nil, fmt.Errorf("cannot build torrent %q with zero files", opts.Name)
 	}
-	if opts.CreatedBy == "" {
-		opts.CreatedBy = "NodeStone Packer v2"
+	deterministic := opts.Policy == PolicyNCPPackV1
+	if opts.Policy != "" && !deterministic {
+		return nil, fmt.Errorf("unsupported pack policy %q (supported: %q)", opts.Policy, PolicyNCPPackV1)
 	}
-	if opts.CreationDate == 0 {
-		opts.CreationDate = time.Now().UTC().Unix()
-	}
-	if len(opts.NSSchemes) == 0 {
-		opts.NSSchemes = []string{"https://"}
+	if deterministic {
+		// Everything deployment-specific is pinned or omitted by the policy; changing any of
+		// these inputs must not move the InfoHash or the torrent bytes.
+		opts.CreatedBy = "NodeStone Packer"
+		opts.CreationDate = 0
+		opts.NSMirrors = nil
+		opts.Trackers = []string{deterministicTracker}
+		opts.WebSeedURLs = nil
+		if len(opts.NSSchemes) == 0 {
+			opts.NSSchemes = []string{"https://"}
+		}
+	} else {
+		if opts.CreatedBy == "" {
+			opts.CreatedBy = "NodeStone Packer v2"
+		}
+		if opts.CreationDate == 0 {
+			opts.CreationDate = time.Now().UTC().Unix()
+		}
+		if len(opts.NSSchemes) == 0 {
+			opts.NSSchemes = []string{"https://"}
+		}
 	}
 
 	fileTree := make(map[string]any)
@@ -122,6 +147,11 @@ func BuildTorrent(opts TorrentOptions) (*BuiltTorrent, error) {
 			if err := validatePathSegment(seg); err != nil {
 				return nil, fmt.Errorf("file %v: %w", f.Segments, err)
 			}
+		}
+		if deterministic && f.Segments[0] != strings.ToLower(f.Segments[0]) {
+			// The first-level directory is the official host and is required to be lowercase:
+			// lowercase is part of the deterministic key, not a display detail.
+			return nil, fmt.Errorf("file %v: first-level host directory %q must be lowercase", f.Segments, f.Segments[0])
 		}
 
 		cur := fileTree
@@ -190,7 +220,7 @@ func BuildTorrent(opts TorrentOptions) (*BuiltTorrent, error) {
 		"ns-schemes":   opts.NSSchemes,
 		"piece length": opts.PieceLength,
 	}
-	if len(opts.NSMirrors) > 0 {
+	if !deterministic && len(opts.NSMirrors) > 0 {
 		infoDict["ns-mirrors"] = opts.NSMirrors
 	}
 
@@ -203,13 +233,18 @@ func BuildTorrent(opts TorrentOptions) (*BuiltTorrent, error) {
 	infoHashHex := hex.EncodeToString(infoHashSum[:])
 
 	topDict := map[string]any{
-		"created by":    opts.CreatedBy,
-		"creation date": opts.CreationDate,
-		"info":          infoDict,
-		"piece layers":  pieceLayers, // Always included even if empty (`12:piece layersde`) per NCP Packer spec
+		"created by":   opts.CreatedBy,
+		"info":         infoDict,
+		"piece layers": pieceLayers, // Always included even if empty (`12:piece layersde`) per NCP Packer spec
+	}
+	if !deterministic {
+		topDict["creation date"] = opts.CreationDate
 	}
 
-	if len(opts.Trackers) > 0 {
+	if deterministic {
+		topDict["announce"] = deterministicTracker
+		topDict["announce-list"] = [][]string{{deterministicTracker}}
+	} else if len(opts.Trackers) > 0 {
 		topDict["announce"] = opts.Trackers[0]
 		announceList := make([][]string, 0, len(opts.Trackers))
 		for _, tr := range opts.Trackers {
