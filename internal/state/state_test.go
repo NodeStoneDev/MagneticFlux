@@ -237,9 +237,9 @@ func TestGetOrComputeFileMerkleRecomputesOnPieceLengthChange(t *testing.T) {
 	}
 }
 
-// The Merkle cache must distinguish the legacy BEP-52 leaf form from the deterministic policy's
-// zero-padded final block; otherwise switching a deployment to v0.12 would reuse the old roots.
-func TestGetOrComputeFileMerkleRecomputesOnPolicyChange(t *testing.T) {
+// Both policy spellings follow BEP-52, so a short final block must produce the same root under
+// the legacy default and ncp-pack-policy/1.
+func TestGetOrComputeFileMerklePolicySpellingsAgree(t *testing.T) {
 	dir := t.TempDir()
 	blob := []byte("hello\n")
 	fp := filepath.Join(dir, "blob.bin")
@@ -262,11 +262,11 @@ func TestGetOrComputeFileMerkleRecomputesOnPolicyChange(t *testing.T) {
 	if string(legacyDefault.PiecesRoot) != string(legacyExplicit.PiecesRoot) {
 		t.Fatal("default and explicit legacy policy disagree")
 	}
-	padded, err := s.GetOrComputeFileMerkle("host/blob.bin", fp, 16384, "ncp-pack-policy/1")
+	deterministic, err := s.GetOrComputeFileMerkle("host/blob.bin", fp, 16384, "ncp-pack-policy/1")
 	if err != nil {
-		t.Fatalf("padded compute: %v", err)
+		t.Fatalf("deterministic compute: %v", err)
 	}
-	if string(padded.PiecesRoot) == string(legacyDefault.PiecesRoot) {
-		t.Fatal("policy change did not invalidate the Merkle cache")
+	if string(deterministic.PiecesRoot) != string(legacyDefault.PiecesRoot) {
+		t.Fatal("legacy and deterministic policies disagree for a short final block")
 	}
 }

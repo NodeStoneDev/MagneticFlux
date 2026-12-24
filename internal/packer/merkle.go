@@ -21,25 +21,24 @@ type FileMerkleResult struct {
 // ComputeFileMerkle computes the BEP-52 `pieces root` and `piece layers` for an io.Reader
 // given a configured pieceLength (must be a power of 2 and >= 16384).
 func ComputeFileMerkle(r io.Reader, pieceLength int) (*FileMerkleResult, error) {
-	return computeFileMerkle(r, pieceLength, true)
+	return computeFileMerkle(r, pieceLength)
 }
 
 // ComputeFileMerkleForPolicy computes the Merkle hashes according to a packaging policy.
-// The deterministic policy (PolicyNCPPackV1) follows BEP-52 and the Compass fixture's
-// zero-padded final leaf block; an empty policy keeps the historical unpadded form so
-// v0.10/v0.11-only deployments keep producing the same torrent bytes.
+// Both the deterministic policy and the historical policy follow BEP-52: a final short
+// block is hashed at its actual length, and only the Merkle tree is padded with zero
+// hashes. Padding the block data itself changes every piece hash whose final block is
+// short and makes compliant clients reject the torrent.
 func ComputeFileMerkleForPolicy(r io.Reader, pieceLength int, policy string) (*FileMerkleResult, error) {
 	switch policy {
-	case "":
-		return computeFileMerkle(r, pieceLength, false)
-	case PolicyNCPPackV1:
-		return computeFileMerkle(r, pieceLength, true)
+	case "", PolicyNCPPackV1:
+		return computeFileMerkle(r, pieceLength)
 	default:
 		return nil, fmt.Errorf("unsupported pack policy %q", policy)
 	}
 }
 
-func computeFileMerkle(r io.Reader, pieceLength int, padLastBlock bool) (*FileMerkleResult, error) {
+func computeFileMerkle(r io.Reader, pieceLength int) (*FileMerkleResult, error) {
 	if pieceLength < BlockSize || (pieceLength&(pieceLength-1)) != 0 {
 		return nil, fmt.Errorf("pieceLength must be a power of 2 and >= %d, got %d", BlockSize, pieceLength)
 	}
@@ -54,14 +53,6 @@ func computeFileMerkle(r io.Reader, pieceLength int, padLastBlock bool) (*FileMe
 		n, err := io.ReadFull(r, buf)
 		if n > 0 {
 			totalLength += int64(n)
-			if padLastBlock && n < BlockSize {
-				// DETERMINISTIC_PACKAGING.md defines the final short block as zero-padded
-				// before hashing. Clear leftovers from the previous full read first.
-				for i := n; i < BlockSize; i++ {
-					buf[i] = 0
-				}
-				n = BlockSize
-			}
 			h := sha256.Sum256(buf[:n])
 			leafHashes = append(leafHashes, h)
 		}

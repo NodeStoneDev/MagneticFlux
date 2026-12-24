@@ -10,7 +10,7 @@ import (
 
 // fixtureFile builds the FileEntry for one file of the cross-implementation fixture in
 // Compass docs/DETERMINISTIC_PACKAGING.md. The Merkle tree comes from the real packer so the test
-// covers the padding rule as well as the torrent bytes.
+// covers the short-final-block rule as well as the torrent bytes.
 func fixtureFile(t *testing.T, name string, content []byte) FileEntry {
 	t.Helper()
 	merkle, err := ComputeFileMerkle(bytes.NewReader(content), 65536)
@@ -51,9 +51,9 @@ func buildFixture(t *testing.T, mutate func(*TorrentOptions)) *BuiltTorrent {
 func TestDeterministicPackagingFixture(t *testing.T) {
 	built := buildFixture(t, nil)
 	const (
-		wantInfoHash = "8bd8e06c0d756ef44740ef8271fce2a8001236e8bd7d4766e5ef3b18d7c103b3"
+		wantInfoHash = "eff268a944a43a1a9e1235f4fc37bc342f8ac6f0c8f03fd242953ad511982633"
 		wantBytes    = 429
-		wantSHA256   = "cf4f0775ed6407435b45617a8bd935a39c56236222cb08409604d063964dd967"
+		wantSHA256   = "d067b04775eb4bf45403d9e8762bfdc6f4856e775ae431da7a9a78ea7a92575a"
 	)
 	if built.InfoHashV2 != wantInfoHash {
 		t.Errorf("InfoHash = %s, want %s", built.InfoHashV2, wantInfoHash)
@@ -147,32 +147,29 @@ func TestLegacyAndDeterministicPoliciesDiffer(t *testing.T) {
 	}
 }
 
-// The deterministic fixture pads the final short 16 KiB block with zero bytes (BEP-52); the empty
-// policy keeps the historical unpadded form produced by earlier releases. Keep both explicit so a
-// future cleanup cannot silently change one of them.
-func TestMerkleLeafPaddingDependsOnPolicy(t *testing.T) {
+// BEP-52 hashes the final short 16 KiB block at its actual length; only the Merkle tree is
+// padded with zero leaf hashes. The deterministic and legacy policies must agree on this, or
+// compliant clients reject every file whose last block is short.
+func TestMerkleShortBlockMatchesBEP52(t *testing.T) {
 	content := []byte("hello\n")
-	padded, err := ComputeFileMerkleForPolicy(bytes.NewReader(content), 65536, PolicyNCPPackV1)
+	deterministic, err := ComputeFileMerkleForPolicy(bytes.NewReader(content), 65536, PolicyNCPPackV1)
 	if err != nil {
-		t.Fatalf("padded merkle: %v", err)
+		t.Fatalf("deterministic merkle: %v", err)
 	}
 	legacy, err := ComputeFileMerkleForPolicy(bytes.NewReader(content), 65536, "")
 	if err != nil {
 		t.Fatalf("legacy merkle: %v", err)
 	}
 
-	full := make([]byte, BlockSize)
-	copy(full, content)
-	wantPadded := sha256.Sum256(full)
-	if !bytes.Equal(padded.PiecesRoot, wantPadded[:]) {
-		t.Errorf("padded root = %x, want sha256(zero-padded block) = %x", padded.PiecesRoot, wantPadded)
+	want := sha256.Sum256(content)
+	if !bytes.Equal(deterministic.PiecesRoot, want[:]) {
+		t.Errorf("deterministic root = %x, want sha256(short block) = %x", deterministic.PiecesRoot, want)
 	}
-	wantLegacy := sha256.Sum256(content)
-	if !bytes.Equal(legacy.PiecesRoot, wantLegacy[:]) {
-		t.Errorf("legacy root = %x, want sha256(short block) = %x", legacy.PiecesRoot, wantLegacy)
+	if !bytes.Equal(legacy.PiecesRoot, want[:]) {
+		t.Errorf("legacy root = %x, want sha256(short block) = %x", legacy.PiecesRoot, want)
 	}
-	if bytes.Equal(padded.PiecesRoot, legacy.PiecesRoot) {
-		t.Fatal("padded and legacy roots unexpectedly agree for a short block")
+	if !bytes.Equal(deterministic.PiecesRoot, legacy.PiecesRoot) {
+		t.Fatal("deterministic and legacy roots disagree for a short block")
 	}
 	if _, err := ComputeFileMerkleForPolicy(bytes.NewReader(content), 65536, "ncp-pack-policy/2"); err == nil {
 		t.Fatal("unknown policy must be rejected")
