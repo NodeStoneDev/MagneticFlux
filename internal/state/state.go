@@ -52,7 +52,7 @@ type CachedFileMerkle struct {
 	Size         int64  `json:"size"`
 	ModTimeUnix  int64  `json:"mod_time_unix"` // UnixNano, despite the historical field name
 	PieceLength  int    `json:"piece_length"`
-	Policy       string `json:"policy,omitempty"` // empty for legacy BEP-52 leaves, PolicyNCPPackV1 for zero-padded leaves
+	Policy       string `json:"policy,omitempty"` // empty for legacy BEP-52 leaves, PolicyNCPPackV1 for deterministic leaves
 	SampleDigest string `json:"sample_digest"`    // SHA-256 over size + head + tail, a cheap content probe
 	PiecesRoot   []byte `json:"pieces_root"`
 	PieceLayers  []byte `json:"piece_layers"`
