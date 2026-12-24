@@ -258,6 +258,13 @@ func (e *Engine) SetDeterministicClosure(enabled bool) {
 	e.deterministicClosure = enabled
 }
 
+// HTTPClient exposes the engine's guarded HTTP client so other downloaders
+// (notably mod-loader seed resolution) share the same egress policy and
+// transport settings.
+func (e *Engine) HTTPClient() *http.Client {
+	return e.client
+}
+
 // FetchRaw downloads a URL in memory (used for version_manifest_v2.json).
 func (e *Engine) FetchRaw(ctx context.Context, rawURL string) ([]byte, error) {
 	if e.documentTimeout > 0 {
@@ -923,4 +930,10 @@ func (e *Engine) downloadBatch(ctx context.Context, items []*DownloadItem) error
 	}
 	wg.Wait()
 	return firstErr
+}
+
+// DownloadBatch downloads every item with the engine's bounded worker pool and
+// per-file retry/validation policy.
+func (e *Engine) DownloadBatch(ctx context.Context, items []*DownloadItem) error {
+	return e.downloadBatch(ctx, items)
 }

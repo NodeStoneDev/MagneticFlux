@@ -32,6 +32,20 @@ type MajorGroupRecord struct {
 	UpdatedAt        string   `json:"updated_at"`
 }
 
+// ModloaderSeedRecord tracks one per-seed torrent in a mod-loader namespace.
+// Entries are keyed by seed name and never merged across seeds: a hot-set
+// change may add or remove one seed without touching the others.
+type ModloaderSeedRecord struct {
+	SeedName         string   `json:"seed_name"`
+	InfoHashV2       string   `json:"infohash_v2"`
+	TorrentLocalPath string   `json:"torrent_local_path"`
+	TorrentSHA256    string   `json:"torrent_sha256"`
+	EntryURLs        []string `json:"entry_urls"`
+	PieceLength      int      `json:"piece_length"`
+	ConfigDigest     string   `json:"config_digest"`
+	UpdatedAt        string   `json:"updated_at"`
+}
+
 // CachedFileMerkle stores precomputed BEP-52 Merkle hashes for a local cached file so re-packing
 // a major version when a new point release comes out doesn't re-hash thousands of unchanged files.
 type CachedFileMerkle struct {
@@ -45,10 +59,11 @@ type CachedFileMerkle struct {
 }
 
 type StateData struct {
-	Revision          int64                       `json:"revision"`
-	PublishedRevision int64                       `json:"published_revision"`
-	MajorGroups       map[string]MajorGroupRecord `json:"major_groups"`
-	MerkleCache       map[string]CachedFileMerkle `json:"merkle_cache"` // key: relative file path "<host>/<path>"
+	Revision          int64                          `json:"revision"`
+	PublishedRevision int64                          `json:"published_revision"`
+	MajorGroups       map[string]MajorGroupRecord    `json:"major_groups"`
+	ModloaderSeeds    map[string]ModloaderSeedRecord `json:"modloader_seeds,omitempty"`
+	MerkleCache       map[string]CachedFileMerkle    `json:"merkle_cache"` // key: relative file path "<host>/<path>"
 	// PublishPending is set before a revision is uploaded and cleared only after every bucket
 	// accepted it. Without it "revision advanced" and "published" are the same bit, so one failed
 	// upload silences every later cycle.
@@ -108,6 +123,12 @@ func LoadStore(path string) (*Store, error) {
 			s.droppedRecords++
 		}
 	}
+	for key, rec := range s.data.ModloaderSeeds {
+		if err := validateModloaderSeedRecord(key, rec); err != nil {
+			delete(s.data.ModloaderSeeds, key)
+			s.droppedRecords++
+		}
+	}
 	return s, nil
 }
 
@@ -144,6 +165,37 @@ func validateMajorGroupRecord(key string, rec MajorGroupRecord) error {
 	for _, v := range rec.PackedVersions {
 		if v == "" || strings.ContainsAny(v, `/\`) || v == "." || v == ".." {
 			return fmt.Errorf("unusable packed version id %q", v)
+		}
+	}
+	return nil
+}
+
+func validateModloaderSeedRecord(key string, rec ModloaderSeedRecord) error {
+	if key == "" {
+		return errors.New("empty modloader seed key")
+	}
+	if rec.SeedName != key {
+		return fmt.Errorf("seed_name %q does not match its key %q", rec.SeedName, key)
+	}
+	if strings.ContainsAny(rec.SeedName, `/\`) || rec.SeedName == "." || rec.SeedName == ".." {
+		return fmt.Errorf("unusable seed name %q", rec.SeedName)
+	}
+	if !isLowerHex64(rec.InfoHashV2) {
+		return fmt.Errorf("infohash_v2 %q is not 64 lowercase hex characters", rec.InfoHashV2)
+	}
+	if rec.TorrentLocalPath == "" ||
+		filepath.Base(rec.TorrentLocalPath) != rec.InfoHashV2+".torrent" {
+		return fmt.Errorf("torrent_local_path %q does not match infohash %q", rec.TorrentLocalPath, rec.InfoHashV2)
+	}
+	if rec.PieceLength <= 0 || rec.PieceLength&(rec.PieceLength-1) != 0 {
+		return fmt.Errorf("piece_length %d is not a positive power of two", rec.PieceLength)
+	}
+	if len(rec.EntryURLs) == 0 {
+		return errors.New("entry_urls must not be empty")
+	}
+	for _, entryURL := range rec.EntryURLs {
+		if entryURL == "" {
+			return errors.New("entry_urls contains an empty URL")
 		}
 	}
 	return nil
@@ -448,6 +500,87 @@ func (s *Store) PruneMajorGroups(activeMajors map[string]bool) error {
 	for k := range s.data.MajorGroups {
 		if !activeMajors[k] {
 			delete(s.data.MajorGroups, k)
+			changed = true
+		}
+	}
+	if changed {
+		return s.saveLocked()
+	}
+	return nil
+}
+
+// NeedsSeedRepack reports whether the named mod-loader seed must be rebuilt.
+// A missing record, a changed packer configuration, a changed piece length, or
+// a missing/tampered cached torrent all force a rebuild.
+func (s *Store) NeedsSeedRepack(seedName string, pieceLength int, configDigest string) (bool, ModloaderSeedRecord) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rec, ok := s.data.ModloaderSeeds[seedName]
+	if !ok {
+		return true, ModloaderSeedRecord{}
+	}
+	if rec.PieceLength != pieceLength {
+		return true, rec
+	}
+	if configDigest != "" && rec.ConfigDigest != configDigest {
+		return true, rec
+	}
+	if rec.TorrentLocalPath == "" {
+		return true, rec
+	}
+	if _, err := os.Stat(rec.TorrentLocalPath); err != nil {
+		return true, rec
+	}
+	if rec.TorrentSHA256 != "" {
+		if sum, err := fileSHA256(rec.TorrentLocalPath); err != nil || sum != rec.TorrentSHA256 {
+			return true, rec
+		}
+	}
+	return false, rec
+}
+
+// ModloaderSeed returns the stored record for seedName.
+func (s *Store) ModloaderSeed(seedName string) (ModloaderSeedRecord, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.data.ModloaderSeeds[seedName]
+	return rec, ok
+}
+
+// HasStaleModloaderSeeds reports whether state still lists a seed that is no
+// longer in the active hot set.
+func (s *Store) HasStaleModloaderSeeds(active map[string]bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for name := range s.data.ModloaderSeeds {
+		if !active[name] {
+			return true
+		}
+	}
+	return false
+}
+
+// UpdateSeed records a newly built seed torrent.
+func (s *Store) UpdateSeed(rec ModloaderSeedRecord) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.data.ModloaderSeeds == nil {
+		s.data.ModloaderSeeds = make(map[string]ModloaderSeedRecord)
+	}
+	rec.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	s.data.ModloaderSeeds[rec.SeedName] = rec
+	return s.saveLocked()
+}
+
+// PruneSeeds removes seed records that are no longer part of the hot set.
+func (s *Store) PruneSeeds(active map[string]bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	changed := false
+	for name := range s.data.ModloaderSeeds {
+		if !active[name] {
+			delete(s.data.ModloaderSeeds, name)
 			changed = true
 		}
 	}

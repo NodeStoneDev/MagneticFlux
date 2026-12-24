@@ -1,0 +1,71 @@
+{
+  "server": {
+    "worker_id": "magneticflux-modloader-neoforge-01",
+    "namespace": "modloader_neoforge",
+    "poll_interval": "10m",
+    "http_listen": ":8080",
+    "http_serve_dir": "./data/output/modloader-neoforge"
+  },
+  "storage": {
+    "cache_dir": "./data/cache-modloader-neoforge",
+    "state_file": "./data/state-modloader-neoforge.json"
+  },
+  "protocols": {
+    "enabled": [
+      "v012"
+    ]
+  },
+  "packer": {
+    "piece_length": 65536,
+    "created_by": "NodeStone Packer v2",
+    "ns_schemes": [
+      "https://"
+    ],
+    "trackers": [
+      "https://tracker.nodestone.io/announce"
+    ],
+    "web_seed_mirrors": {
+      "maven.neoforged.net": [
+        {
+          "from": "releases/",
+          "to": [
+            "https://mirror.nju.edu.cn/bmclapi"
+          ],
+          "note": "官方 subpath 含 releases/，NJU 镜像路径不含；剥掉后实测 206，total 3516015 与官方一致"
+        }
+      ],
+      "libraries.minecraft.net": [
+        {
+          "from": "com/mojang/",
+          "to": [],
+          "note": "NJU 对 com/mojang 组返回 404，明确不镜像；仅用官方源"
+        },
+        {
+          "from": "",
+          "to": [
+            "https://mirror.nju.edu.cn/bmclapi"
+          ],
+          "note": "共享库，配置同 minecraft 命名空间"
+        }
+      ]
+    }
+  },
+  "modloader": {
+    "neoforge_maven_base": "https://maven.neoforged.net/releases/",
+    "minecraft_libraries_base": "https://libraries.minecraft.net/"
+  },
+  "minisign": {
+    "private_key_path": "/app/keys/minisign.key",
+    "auto_generate": false
+  },
+  "buckets": [
+    {
+      "name": "local-http",
+      "type": "local",
+      "enabled": true,
+      "local_dir": "./data/output/modloader-neoforge",
+      "public_base_url": "http://127.0.0.1:8080",
+      "inline_torrent": false
+    }
+  ]
+}

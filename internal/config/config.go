@@ -54,6 +54,7 @@ type Config struct {
 	Storage      StorageConfig       `json:"storage"`
 	Protocols    ProtocolsConfig     `json:"protocols"`
 	Mojang       MojangConfig        `json:"mojang"`
+	Modloader    ModloaderConfig     `json:"modloader,omitempty"`
 	Packer       PackerConfig        `json:"packer"`
 	Minisign     MinisignConfig      `json:"minisign"`
 	Buckets      []BucketConfig      `json:"buckets"`
@@ -175,12 +176,40 @@ type WhitelistConfig struct {
 }
 
 type PackerConfig struct {
-	PieceLength int                 `json:"piece_length"` // Power of 2 >= 16384 (default 16384; configurable e.g. 65536, 262144)
-	CreatedBy   string              `json:"created_by"`
-	NSSchemes   []string            `json:"ns_schemes"`
-	NSMirrors   map[string][]string `json:"ns_mirrors"`
-	Trackers    []string            `json:"trackers"`
-	WebSeedURLs []string            `json:"webseed_urls"` // Optional top-level url-list
+	PieceLength    int                       `json:"piece_length"` // Power of 2 >= 16384 (default 16384; configurable e.g. 65536, 262144)
+	CreatedBy      string                    `json:"created_by"`
+	NSSchemes      []string                  `json:"ns_schemes"`
+	NSMirrors      map[string][]string       `json:"ns_mirrors"`
+	WebSeedMirrors map[string][]MirrorConfig `json:"web_seed_mirrors,omitempty"`
+	Trackers       []string                  `json:"trackers"`
+	WebSeedURLs    []string                  `json:"webseed_urls"` // Optional top-level url-list
+}
+
+// MirrorConfig is one NCP mount entry: it maps a longest-prefix matched
+// subpath prefix (`from`) to mirror base URL templates (`to`). An entry with
+// an empty `to` list explicitly blocks mirroring for the matched prefix.
+type MirrorConfig struct {
+	From string   `json:"from,omitempty"`
+	To   []string `json:"to"`
+	Note string   `json:"note,omitempty"`
+}
+
+// ModloaderConfig overrides the upstream endpoints used by mod-loader seed
+// resolution. Empty fields keep the official public endpoints.
+type ModloaderConfig struct {
+	FabricMetaBase         string `json:"fabric_meta_base,omitempty"`
+	FabricMavenBase        string `json:"fabric_maven_base,omitempty"`
+	ForgePromotionsBase    string `json:"forge_promotions_base,omitempty"`
+	ForgeMavenBase         string `json:"forge_maven_base,omitempty"`
+	NeoForgeMavenBase      string `json:"neoforge_maven_base,omitempty"`
+	MinecraftLibrariesBase string `json:"minecraft_libraries_base,omitempty"`
+}
+
+// IsZero reports whether no mod-loader upstream override is configured.
+func (m ModloaderConfig) IsZero() bool {
+	return m.FabricMetaBase == "" && m.FabricMavenBase == "" &&
+		m.ForgePromotionsBase == "" && m.ForgeMavenBase == "" &&
+		m.NeoForgeMavenBase == "" && m.MinecraftLibrariesBase == ""
 }
 
 type MinisignConfig struct {
@@ -433,10 +462,16 @@ func (c *Config) Validate() error {
 	wl.AllowTypes = trimNonEmpty(wl.AllowTypes)
 	wl.MajorVersions = trimNonEmpty(wl.MajorVersions)
 	wl.ExactVersions = trimNonEmpty(wl.ExactVersions)
-	if len(wl.AllowTypes) == 0 && len(wl.MajorVersions) == 0 && len(wl.ExactVersions) == 0 {
+	modloaderNamespace := isModloaderNamespace(ns)
+	if !modloaderNamespace && len(wl.AllowTypes) == 0 && len(wl.MajorVersions) == 0 && len(wl.ExactVersions) == 0 {
 		return errors.New("mojang.whitelist selects nothing: allow_types, major_versions and exact_versions are all empty. " +
 			"An empty whitelist means every type, i.e. all 926 versions of the current Mojang catalogue and roughly 126 GiB of downloads; " +
 			"list at least one type, major version or exact version explicitly")
+	}
+	if modloaderNamespace {
+		if len(c.Protocols.Enabled) != 1 || strings.TrimSpace(c.Protocols.Enabled[0]) != "v012" {
+			return fmt.Errorf("server.namespace %q is a mod-loader namespace and requires protocols.enabled to be exactly [\"v012\"]", ns)
+		}
 	}
 	if wl.MaxMajorGroups < 0 {
 		return fmt.Errorf("mojang.whitelist.max_major_groups must not be negative (got %d); use 0 for no limit", wl.MaxMajorGroups)
@@ -458,6 +493,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Packer.PieceLength > MaxPieceLength {
 		return fmt.Errorf("packer.piece_length must be at most %d (got %d): larger pieces multiply the piece-layer size every client has to hold in memory", MaxPieceLength, c.Packer.PieceLength)
+	}
+	if modloaderNamespace && c.Packer.PieceLength != 65536 {
+		return fmt.Errorf("packer.piece_length must be 65536 for mod-loader namespaces (got %d): the fixed piece size keeps shared Minecraft libraries piece-aligned with the minecraft namespace", c.Packer.PieceLength)
 	}
 	if strings.TrimSpace(c.Packer.CreatedBy) == "" {
 		return errors.New("packer.created_by must be set: it is part of the torrent info dictionary")
@@ -501,6 +539,64 @@ func (c *Config) Validate() error {
 	}
 	for i, w := range c.Packer.WebSeedURLs {
 		if err := validateHTTPURL(fmt.Sprintf("packer.webseed_urls[%d]", i), w); err != nil {
+			return err
+		}
+	}
+	for host, mounts := range c.Packer.WebSeedMirrors {
+		if err := validateMirrorHost(fmt.Sprintf("packer.web_seed_mirrors host %q", host), host); err != nil {
+			return err
+		}
+		seenFrom := make(map[string]bool, len(mounts))
+		for i := range mounts {
+			m := &mounts[i]
+			field := fmt.Sprintf("packer.web_seed_mirrors[%q][%d]", host, i)
+			if strings.HasPrefix(m.From, "/") {
+				return fmt.Errorf("%s.from %q must not begin with \"/\": from values are subpath prefixes, not absolute paths", field, m.From)
+			}
+			if strings.ContainsAny(m.From, "?#\\") || strings.ContainsAny(m.From, " \t\r\n") {
+				return fmt.Errorf("%s.from %q must not contain query, fragment, backslash or whitespace characters", field, m.From)
+			}
+			trimmedFrom := strings.TrimSuffix(m.From, "/")
+			if trimmedFrom != "" {
+				for _, seg := range strings.Split(trimmedFrom, "/") {
+					if seg == "" || seg == "." || seg == ".." {
+						return fmt.Errorf("%s.from %q contains an empty, \".\" or \"..\" segment", field, m.From)
+					}
+				}
+			}
+			if seenFrom[m.From] {
+				return fmt.Errorf("%s.from %q is duplicated for host %q: each subpath must match at most one mount entry", field, m.From, host)
+			}
+			seenFrom[m.From] = true
+			if m.To == nil {
+				return fmt.Errorf("%s.to must be an array; use [] to explicitly stop mirroring for this prefix", field)
+			}
+			for j := range m.To {
+				if err := validateMirrorBaseURL(fmt.Sprintf("%s.to[%d]", field, j), m.To[j]); err != nil {
+					return err
+				}
+			}
+		}
+		c.Packer.WebSeedMirrors[host] = mounts
+	}
+
+	// --- modloader ---
+	modloaderEndpoints := []struct {
+		field string
+		value string
+	}{
+		{"modloader.fabric_meta_base", c.Modloader.FabricMetaBase},
+		{"modloader.fabric_maven_base", c.Modloader.FabricMavenBase},
+		{"modloader.forge_promotions_base", c.Modloader.ForgePromotionsBase},
+		{"modloader.forge_maven_base", c.Modloader.ForgeMavenBase},
+		{"modloader.neoforge_maven_base", c.Modloader.NeoForgeMavenBase},
+		{"modloader.minecraft_libraries_base", c.Modloader.MinecraftLibrariesBase},
+	}
+	for _, endpoint := range modloaderEndpoints {
+		if endpoint.value == "" {
+			continue
+		}
+		if err := validateHTTPURL(endpoint.field, endpoint.value); err != nil {
 			return err
 		}
 	}
@@ -674,6 +770,103 @@ func validateHTTPURL(field, raw string) error {
 	}
 	if u.Host == "" {
 		return fmt.Errorf("%s %q has no host", field, raw)
+	}
+	return nil
+}
+
+func isModloaderNamespace(ns string) bool {
+	switch ns {
+	case "modloader_fabric", "modloader_forge", "modloader_neoforge":
+		return true
+	default:
+		return false
+	}
+}
+
+func validateMirrorHost(field, host string) error {
+	if host == "" {
+		return fmt.Errorf("%s is empty", field)
+	}
+	if host != strings.ToLower(host) {
+		return fmt.Errorf("%s %q must be lowercase", field, host)
+	}
+	if strings.ContainsAny(host, "/?#\\") || strings.ContainsAny(host, " \t\r\n") {
+		return fmt.Errorf("%s %q must be a bare host name without slashes, query, fragment or whitespace", field, host)
+	}
+	return nil
+}
+
+var mirrorTemplateVariables = map[string]bool{
+	"PROVIDER_URL": true,
+	"MANIFEST_URL": true,
+	"NAMESPACE":    true,
+	"REVISION":     true,
+}
+
+// validateMirrorBaseURL validates a mirror base URL template. Allowed
+// variables are expanded to a harmless placeholder before parsing; literal
+// "$", "$$${", unknown variables and malformed templates are rejected. The
+// rules mirror the v012 NSCl mirror validator.
+func validateMirrorBaseURL(field, raw string) error {
+	if raw == "" {
+		return fmt.Errorf("%s is empty", field)
+	}
+	if raw != strings.TrimSpace(raw) {
+		return fmt.Errorf("%s %q must not have leading or trailing whitespace", field, raw)
+	}
+	if strings.HasSuffix(raw, "/") {
+		return fmt.Errorf("%s %q must not end with \"/\": mirror base URLs are concatenated as base + \"/\" + subpath", field, raw)
+	}
+	if strings.ContainsAny(raw, " \t\r\n") {
+		return fmt.Errorf("%s %q must not contain whitespace", field, raw)
+	}
+	var sample strings.Builder
+	for i := 0; i < len(raw); {
+		if raw[i] != '$' {
+			sample.WriteByte(raw[i])
+			i++
+			continue
+		}
+		if i+1 < len(raw) && raw[i+1] == '$' {
+			if i+2 < len(raw) && raw[i+2] == '{' {
+				return fmt.Errorf("%s %q contains \"$${\": a literal dollar cannot precede a template variable", field, raw)
+			}
+			sample.WriteByte('$')
+			i += 2
+			continue
+		}
+		if i+1 >= len(raw) || raw[i+1] != '{' {
+			return fmt.Errorf("%s %q contains a lone \"$\": use \"$$\" for a literal dollar sign", field, raw)
+		}
+		end := strings.IndexByte(raw[i+2:], '}')
+		if end < 0 {
+			return fmt.Errorf("%s %q has an unterminated template variable", field, raw)
+		}
+		name := raw[i+2 : i+2+end]
+		if !mirrorTemplateVariables[name] {
+			return fmt.Errorf("%s %q uses unknown template variable \"${%s}\" (allowed: ${PROVIDER_URL}, ${MANIFEST_URL}, ${NAMESPACE}, ${REVISION})", field, raw, name)
+		}
+		switch name {
+		case "PROVIDER_URL", "MANIFEST_URL":
+			// These built-ins expand to an absolute URL and may supply scheme/host.
+			sample.WriteString("https://placeholder.invalid")
+		default:
+			sample.WriteString("placeholder")
+		}
+		i += 2 + end + 1
+	}
+	u, err := url.Parse(sample.String())
+	if err != nil {
+		return fmt.Errorf("%s %q is not a valid URL template: %w", field, raw, err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("%s %q must be an absolute http(s) URL template", field, raw)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("%s %q has no host", field, raw)
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("%s %q must not carry userinfo, query or fragment", field, raw)
 	}
 	return nil
 }

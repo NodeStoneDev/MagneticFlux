@@ -1,0 +1,71 @@
+{
+  "server": {
+    "worker_id": "magneticflux-modloader-fabric-01",
+    "namespace": "modloader_fabric",
+    "poll_interval": "10m",
+    "http_listen": ":8080",
+    "http_serve_dir": "./data/output/modloader-fabric"
+  },
+  "storage": {
+    "cache_dir": "./data/cache-modloader-fabric",
+    "state_file": "./data/state-modloader-fabric.json"
+  },
+  "protocols": {
+    "enabled": [
+      "v012"
+    ]
+  },
+  "packer": {
+    "piece_length": 65536,
+    "created_by": "NodeStone Packer v2",
+    "ns_schemes": [
+      "https://"
+    ],
+    "trackers": [
+      "https://tracker.nodestone.io/announce"
+    ],
+    "web_seed_mirrors": {
+      "maven.fabricmc.net": [
+        {
+          "to": [
+            "https://mirror.nju.edu.cn/bmclapi"
+          ],
+          "note": "fabric-loader-0.16.14.jar 实测 206，total 1416842 与官方一致；同 host 同路径族覆盖其余库，未逐一复测"
+        }
+      ],
+      "libraries.minecraft.net": [
+        {
+          "from": "com/mojang/",
+          "to": [],
+          "note": "NJU 对 com/mojang 组返回 404，明确不镜像；仅用官方源"
+        },
+        {
+          "from": "",
+          "to": [
+            "https://mirror.nju.edu.cn/bmclapi"
+          ],
+          "note": "共享库，配置同 minecraft 命名空间"
+        }
+      ]
+    }
+  },
+  "modloader": {
+    "fabric_meta_base": "https://meta.fabricmc.net",
+    "fabric_maven_base": "https://maven.fabricmc.net/",
+    "minecraft_libraries_base": "https://libraries.minecraft.net/"
+  },
+  "minisign": {
+    "private_key_path": "/app/keys/minisign.key",
+    "auto_generate": false
+  },
+  "buckets": [
+    {
+      "name": "local-http",
+      "type": "local",
+      "enabled": true,
+      "local_dir": "./data/output/modloader-fabric",
+      "public_base_url": "http://127.0.0.1:8080",
+      "inline_torrent": false
+    }
+  ]
+}

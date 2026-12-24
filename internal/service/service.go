@@ -16,6 +16,7 @@ import (
 
 	"github.com/NodeStoneDev/magneticflux/internal/config"
 	"github.com/NodeStoneDev/magneticflux/internal/controlplane"
+	"github.com/NodeStoneDev/magneticflux/internal/modloader"
 	"github.com/NodeStoneDev/magneticflux/internal/mojang"
 	"github.com/NodeStoneDev/magneticflux/internal/norm"
 	"github.com/NodeStoneDev/magneticflux/internal/packer"
@@ -40,6 +41,7 @@ type ProviderService struct {
 	cfg       *config.Config
 	store     *state.Store
 	engine    *mojang.Engine
+	modloader *modloader.Client
 	keyPair   *signer.KeyPair
 	control   *controlplane.Client
 	publicKey string
@@ -111,9 +113,17 @@ func NewProviderService(cfg *config.Config) (*ProviderService, error) {
 	}
 
 	svc := &ProviderService{
-		cfg:       cfg,
-		store:     store,
-		engine:    engine,
+		cfg:    cfg,
+		store:  store,
+		engine: engine,
+		modloader: modloader.NewClient(engine.HTTPClient(), modloader.Options{
+			FabricMetaBase:         cfg.Modloader.FabricMetaBase,
+			FabricMavenBase:        cfg.Modloader.FabricMavenBase,
+			ForgePromotionsURL:     cfg.Modloader.ForgePromotionsBase,
+			ForgeMavenBase:         cfg.Modloader.ForgeMavenBase,
+			NeoForgeMavenBase:      cfg.Modloader.NeoForgeMavenBase,
+			MinecraftLibrariesBase: cfg.Modloader.MinecraftLibrariesBase,
+		}),
 		keyPair:   kp,
 		publicKey: publicKey,
 		builders:  builders,
@@ -229,6 +239,12 @@ func (s *ProviderService) SetAllowPrivateEgress(allow bool) {
 // SyncOnce executes a single poll-pack-sign-publish cycle.
 // It returns (updated bool, revision int64, err error).
 func (s *ProviderService) SyncOnce(ctx context.Context, forcePublish bool) (bool, int64, error) {
+	if s.isModloader() {
+		if s.control != nil {
+			return s.syncModloaderControlPlane(ctx, forcePublish)
+		}
+		return s.syncModloaderLocal(ctx, forcePublish)
+	}
 	if s.control != nil {
 		return s.syncControlPlane(ctx, forcePublish)
 	}
@@ -544,24 +560,32 @@ func (s *ProviderService) pruneStaleTorrents(buildCtx *protocol.BuildContext) {
 // ns-mirrors and webseed URLs sit outside the info dictionary, so changing them changes the
 // published file without changing the infohash.
 func (s *ProviderService) packerConfigDigest() string {
+	var modloaderConfig any
+	if !s.cfg.Modloader.IsZero() {
+		modloaderConfig = s.cfg.Modloader
+	}
 	payload := struct {
-		PieceLength int      `json:"piece_length"`
-		Policy      string   `json:"policy,omitempty"`
-		Closure     string   `json:"closure,omitempty"`
-		CreatedBy   string   `json:"created_by"`
-		NSSchemes   []string `json:"ns_schemes"`
-		Trackers    []string `json:"trackers"`
-		WebSeedURLs []string `json:"webseed_urls"`
-		NSMirrors   any      `json:"ns_mirrors"`
+		PieceLength    int      `json:"piece_length"`
+		Policy         string   `json:"policy,omitempty"`
+		Closure        string   `json:"closure,omitempty"`
+		CreatedBy      string   `json:"created_by"`
+		NSSchemes      []string `json:"ns_schemes"`
+		Trackers       []string `json:"trackers"`
+		WebSeedURLs    []string `json:"webseed_urls"`
+		NSMirrors      any      `json:"ns_mirrors"`
+		WebSeedMirrors any      `json:"web_seed_mirrors,omitempty"`
+		Modloader      any      `json:"modloader,omitempty"`
 	}{
-		PieceLength: s.cfg.Packer.PieceLength,
-		Policy:      s.packPolicy(),
-		Closure:     s.deterministicClosureRevision(),
-		CreatedBy:   s.cfg.Packer.CreatedBy,
-		NSSchemes:   s.cfg.Packer.NSSchemes,
-		Trackers:    s.cfg.Packer.Trackers,
-		WebSeedURLs: s.cfg.Packer.WebSeedURLs,
-		NSMirrors:   s.cfg.Packer.NSMirrors,
+		PieceLength:    s.cfg.Packer.PieceLength,
+		Policy:         s.packPolicy(),
+		Closure:        s.deterministicClosureRevision(),
+		CreatedBy:      s.cfg.Packer.CreatedBy,
+		NSSchemes:      s.cfg.Packer.NSSchemes,
+		Trackers:       s.cfg.Packer.Trackers,
+		WebSeedURLs:    s.cfg.Packer.WebSeedURLs,
+		NSMirrors:      s.cfg.Packer.NSMirrors,
+		WebSeedMirrors: s.cfg.Packer.WebSeedMirrors,
+		Modloader:      modloaderConfig,
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -602,6 +626,21 @@ func (s *ProviderService) packPolicy() string {
 // webSeedMirrors converts the configured legacy host -> URL-prefix table into the mount table
 // carried by v0.12 manifests. Older builders ignore the field.
 func (s *ProviderService) webSeedMirrors() map[string][]protocol.WebSeedMirror {
+	if len(s.cfg.Packer.WebSeedMirrors) > 0 {
+		out := make(map[string][]protocol.WebSeedMirror, len(s.cfg.Packer.WebSeedMirrors))
+		for host, mounts := range s.cfg.Packer.WebSeedMirrors {
+			list := make([]protocol.WebSeedMirror, 0, len(mounts))
+			for _, mount := range mounts {
+				to := append([]string(nil), mount.To...)
+				if to == nil {
+					to = []string{}
+				}
+				list = append(list, protocol.WebSeedMirror{From: mount.From, To: to, Note: mount.Note})
+			}
+			out[host] = list
+		}
+		return out
+	}
 	if len(s.cfg.Packer.NSMirrors) == 0 {
 		return nil
 	}

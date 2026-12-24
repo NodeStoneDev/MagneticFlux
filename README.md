@@ -34,6 +34,10 @@ A Compass Provider —— 基于 [NodeStone Compass Protocol (NCP)](https://gith
    * Provider 启动时用 Worker `/v1/status` 对账 revision（只能向上），本地验签 Worker 返回的 Minisign 后调用 `complete`；Worker 确认发布前，provider 的 `publish_pending` 保持为真，`/healthz` 返回 503。
    * v0.10 / v0.11 仍使用 `latest.json.minisig`；NCP v0.12 草案将签名文件名改为 `latest.json.<revision>.minisig`，由 Worker 按协议版本选择写法。
    * **两种凭证来源**：本地配置模式继续从 `config.json` + 环境变量读取 S3 凭据（兼容保留）；**token-only 托管模式**只需 `MAGNETICFLUX_TOKEN`，Provider 通过 Worker `/v1/provider/bootstrap` 获取完整配置和 S3 凭据，凭据只保存在内存，每天刷新；token 被撤销或刷新失败时清除内存配置/凭据并停止，不会用旧凭据继续打包。
+7. **Mod-loader 命名空间（Fabric / Forge / NeoForge）**：
+   * 通过 `server.namespace` 选择 `modloader_fabric`、`modloader_forge` 或 `modloader_neoforge`，按热门版本集合为每个 `(Minecraft 版本, loader 版本)` 打一颗独立种子，命名分别为 `fabric-<mc>-<loader>`、`forge-<mc>-<version>`、`neoforge-<mc>-<version>`。
+   * 仅支持 NCP v0.12（`protocols.enabled` 必须为 `["v012"]`）与固定 `packer.piece_length: 65536`；不需要 Mojang `whitelist`，也不会请求 Mojang 版本清单。
+   * 热门集合随上游元数据更新：只重打发生变化或失效的种子，保留未变化的种子状态与缓存；发布沿用 `v012/<namespace>/latest.json`、`nsci` 与内容寻址 torrent 对象。镜像挂载表使用 `packer.web_seed_mirrors`，写入各命名空间的 NSCL 而不写入种子。
 
 ---
 
@@ -44,9 +48,13 @@ A Compass Provider —— 基于 [NodeStone Compass Protocol (NCP)](https://gith
 ├── cmd/provider/main.go            # CLI 入口、定时轮询守护进程与内置 HTTP Delivery 服务
 ├── configs/config.example.json     # 完整配置文件模板
 ├── configs/config.controlplane.example.json # 控制平面配置模板（仅 S3/R2 桶；也作为托管模式写入 Worker 的机器配置种子）
+├── configs/config.modloader-fabric.example.json   # modloader_fabric 配置模板
+├── configs/config.modloader-forge.example.json    # modloader_forge 配置模板
+├── configs/config.modloader-neoforge.example.json # modloader_neoforge 配置模板
 ├── internal/
 │   ├── config/                     # 配置结构体加载与校验
 │   ├── controlplane/               # Worker HTTP 客户端（bootstrap/锁/心跳/签名/完成/状态）
+│   ├── modloader/                  # Fabric/Forge/NeoForge 种子解析、热门版本选择与确定性描述
 │   ├── mojang/                     # Mojang 轮询、白名单过滤、依赖解析与并发缓存下载引擎
 │   ├── norm/                       # RFC 3986 URL 规范化与 NSFID (url:<Base64> / sha256:<Hex>) 编码
 │   ├── packer/                     # BitTorrent v2 (BEP-52) Merkle 树、Bencode 与种子构建器
@@ -55,6 +63,7 @@ A Compass Provider —— 基于 [NodeStone Compass Protocol (NCP)](https://gith
 │   │   ├── objects.go              # v010/v011 共享的对象路径、URL 与磁力链接构造
 │   │   ├── v011/                   # NCP v0.11.0 实现（nsci 外置 + assets.direct_file）
 │   │   ├── v010/                   # NCP v0.10.0 实现（内联 raw_kv，兼容保留）
+│   │   ├── v012/                   # NCP v0.12.0 实现（web_seed_mirrors + 确定性打包）
 │   ├── publisher/                  # 多存储桶差异化发布驱动 (Local Directory + S3 V4)
 │   ├── service/                    # 轮询-下载-打包-签名-多桶分发全链路编排服务
 │   ├── signer/                     # 纯 Go Minisign 密钥生成、签名与验签实现
@@ -64,6 +73,50 @@ A Compass Provider —— 基于 [NodeStone Compass Protocol (NCP)](https://gith
 ├── docker-compose.controlplane.yml # 本地配置的 Worker 控制平面模式编排（仅 /healthz）
 └── docker-compose.managed.yml      # token-only 托管模式编排（无 configs 卷、无 S3 环境变量）
 ```
+
+---
+
+## Mod-loader 命名空间
+
+MagneticFlux 可以为 Fabric、Forge 与 NeoForge 各运行一个独立 Provider；每个 Provider
+只维护自己的命名空间、revision 与上游镜像表：
+
+| `server.namespace` | 热门集合 | 种子名 |
+| :--- | :--- | :--- |
+| `modloader_fabric` | 每个 stable Minecraft 版本当前最新的 stable Fabric loader | `fabric-<mc>-<loader>` |
+| `modloader_forge` | 每条有 installer 的版本线当前推荐版本（`recommended` 优先，缺失取 `latest`） | `forge-<mc>-<version>` |
+| `modloader_neoforge` | 每条有 installer 的版本线按 Minecraft 版本取最大版本（stable/beta，排除无法映射的快照） | `neoforge-<mc>-<version>` |
+
+要点：
+
+* 只支持 `protocols.enabled: ["v012"]`，`packer.piece_length` 固定为 `65536`；配置校验会拒绝其它组合。
+* 不需要也不会使用 `mojang.whitelist`；mod-loader Provider 从不读取 `version_manifest_v2.json`，
+  种子完全由上游 loader 元数据与 installer/profile 决定。
+* `modloader.*` 的六个上游地址均可覆写（默认官方源）；示例配置已包含默认值。
+* `packer.web_seed_mirrors` 采用挂载表语义：`from` 是子路径前缀，`to` 是镜像基地址列表，
+  `to: []` 明确屏蔽该前缀；同一 host 内 `from` 不可重复。该表只写入 NSCL，不写入种子，
+  修改镜像不会改变任何 InfoHash；未配置该表时会回退到旧 `packer.ns_mirrors` 的整路径挂载映射，
+  推荐按示例显式配置 `web_seed_mirrors`。
+* 种子内有 3 类文件：installer/profile/library；Fabric 的 `intermediary` 与 `fabric-loader`
+  jar 在 profile 中没有哈希，由 Provider 下载后计算 SHA-1/SHA-256/长度再纳入描述。
+* 热门版本变化时旧种子被撤销（对应 torrent 对象由发布器按 NSCL 引用清理），旧版本转入长尾。
+  状态保存在 `modloader_seeds`，缓存 torrent 的缺失、被改动或配置摘要变化都会触发重打。
+
+命令行示例（单次同步便于验证；去掉 `-once` 即为常驻轮询）：
+
+```bash
+go build -o magneticflux ./cmd/provider
+
+./magneticflux -config ./configs/config.modloader-fabric.example.json -once
+./magneticflux -config ./configs/config.modloader-forge.example.json -once
+./magneticflux -config ./configs/config.modloader-neoforge.example.json -once
+```
+
+使用 Docker 时，可把 `docker-compose.yml` 中的 `./configs/config.json` 换成对应的
+`configs/config.modloader-*.example.json`（或复制为 `configs/config.json`），并保留
+`./data` 与只读 `./keys` 挂载。一个 `data` 目录只服务一个命名空间；多个 mod-loader
+Provider 应使用各自的 `storage.cache_dir`、`storage.state_file` 与输出目录（示例配置已按
+命名空间分开）。
 
 ---
 
@@ -83,7 +136,7 @@ cp .env.example .env          # 填 R2_/S3_ 凭据与 MF_UID/MF_GID；.env 已�
 
 配置校验是**严格**的：拼错的键名、写错的时长、错的类型都会让进程带着明确错误退出，而不是被静默忽略后按默认值继续跑。几条容易踩的：
 
-* `whitelist` 的 `allow_types`、`major_versions`、`exact_versions` 不能全空——全空等于「所有类型」，也就是当前 926 个版本、约 126 GiB 下载量。
+* `whitelist` 的 `allow_types`、`major_versions`、`exact_versions` 不能全空——全空等于「所有类型」，也就是当前 926 个版本、约 126 GiB 下载量（`modloader_*` 命名空间除外，它们不需要白名单）。
 * `max_versions_per_major` 默认 `0`（该大版本下所有小版本）。协议要求一个大版本种子覆盖其全部小版本；设成 `2` 只会让客户端请求 `1.21.1` 时查不到而回退直连。
 * `major_versions` 的条目数不能超过 `max_major_groups`（`0` = 不限），超出会报错而不是静默丢弃。
 * 每个桶的 `name` 必须唯一；`local` 桶的 `local_dir` 必须唯一；`http_listen` 非空时 `http_serve_dir` 必须是某个本地桶的 `local_dir`，否则内置 HTTP 服务会对所有已发布文件回 404。`control_plane.enabled=true` 时允许 `http_serve_dir` 为空，此时内置 HTTP 服务只提供 `/healthz`。

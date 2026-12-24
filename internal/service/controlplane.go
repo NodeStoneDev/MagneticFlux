@@ -152,6 +152,29 @@ func (s *ProviderService) syncControlPlane(ctx context.Context, forcePublish boo
 	}
 
 	triggerDigest := s.controlPlaneTriggerDigest(cycle)
+	rawFiles := []protocol.RawFileArtifact{
+		{
+			NormalizedURL: cycle.NormalizedManifestURL,
+			SHA256Hex:     cycle.ManifestSHA,
+			Content:       cycle.ManifestBytes,
+		},
+	}
+	return s.controlPlanePublish(ctx, forcePublish, triggerDigest, rawFiles, func(leaseCtx context.Context) ([]protocol.TorrentArtifact, error) {
+		_, artifacts, err := s.packMajorGroups(leaseCtx, cycle.Groups, cycle.ConfigDigest)
+		return artifacts, err
+	})
+}
+
+// controlPlanePublish owns the Worker lease/publish protocol around a caller-supplied
+// prepare callback. prepare builds and uploads nothing itself beyond the persistent cache
+// and returns the torrent artifacts that belong into the revision's manifests.
+func (s *ProviderService) controlPlanePublish(
+	ctx context.Context,
+	forcePublish bool,
+	triggerDigest string,
+	rawFiles []protocol.RawFileArtifact,
+	prepare func(context.Context) ([]protocol.TorrentArtifact, error),
+) (bool, int64, error) {
 	acq, err := s.acquireWithRefresh(ctx, triggerDigest, forcePublish)
 	if err != nil {
 		if controlplane.IsCode(err, "lock_held") || controlplane.IsCode(err, "busy") {
@@ -215,24 +238,17 @@ func (s *ProviderService) syncControlPlane(ctx context.Context, forcePublish boo
 		return false, s.store.Revision(), err
 	}
 
-	anyRepacked, majorArtifacts, err := s.packMajorGroups(leaseCtx, cycle.Groups, cycle.ConfigDigest)
+	majorArtifacts, err := prepare(leaseCtx)
 	if err != nil {
 		return fail(fmt.Sprintf("prepare revision %d", acq.Revision), err, true)
 	}
-	_ = anyRepacked
 
 	buildCtx := &protocol.BuildContext{
-		Namespace:    s.cfg.Server.Namespace,
-		Revision:     acq.Revision,
-		GeneratedBy:  s.cfg.Server.WorkerID,
-		GenerateDate: time.Now().UTC(),
-		RawFiles: []protocol.RawFileArtifact{
-			{
-				NormalizedURL: cycle.NormalizedManifestURL,
-				SHA256Hex:     cycle.ManifestSHA,
-				Content:       cycle.ManifestBytes,
-			},
-		},
+		Namespace:      s.cfg.Server.Namespace,
+		Revision:       acq.Revision,
+		GeneratedBy:    s.cfg.Server.WorkerID,
+		GenerateDate:   time.Now().UTC(),
+		RawFiles:       rawFiles,
 		MajorTorrents:  majorArtifacts,
 		WebSeedMirrors: s.webSeedMirrors(),
 	}
