@@ -37,6 +37,11 @@ type fakeModloaderUpstream struct {
 	fabricProfileFetches map[string]int
 	mojangHits           int
 	failArtifacts        bool
+	failAll              bool
+	// contentBaseURL is the origin embedded in generated documents. It is the
+	// upstream's own URL normally; a mirror clone sets it to the official
+	// origin so the mirrored bytes are identical to the official bytes.
+	contentBaseURL string
 
 	forgeMinecraft string
 	forgeVersion   string
@@ -56,6 +61,7 @@ func newFakeModloaderUpstream(t *testing.T, loader modloader.Loader) *fakeModloa
 	}
 	u.srv = httptest.NewServer(http.HandlerFunc(u.serveHTTP))
 	t.Cleanup(u.srv.Close)
+	u.contentBaseURL = u.srv.URL
 	u.init()
 	return u
 }
@@ -69,11 +75,11 @@ func (u *fakeModloaderUpstream) init() {
 	case modloader.LoaderForge:
 		u.forgeMinecraft = "1.21.4"
 		u.forgeVersion = "54.1.22"
-		u.forgeInstaller = u.buildInstaller("1.21.4", "54.1.22", "example/forgelib/1.0/forgelib-1.0.jar", u.srv.URL+"/libs/forgelib.jar", []byte("forge-lib"))
+		u.forgeInstaller = u.buildInstaller("1.21.4", "54.1.22", "example/forgelib/1.0/forgelib-1.0.jar", u.contentBaseURL+"/libs/forgelib.jar", []byte("forge-lib"))
 	case modloader.LoaderNeoForge:
 		u.neoMinecraft = "1.21.4"
 		u.neoVersion = "21.4.161"
-		u.neoInstaller = u.buildInstaller("1.21.4", "21.4.161", "example/neolib/1.0/neolib-1.0.jar", u.srv.URL+"/libs/neolib.jar", []byte("neo-lib"))
+		u.neoInstaller = u.buildInstaller("1.21.4", "21.4.161", "example/neolib/1.0/neolib-1.0.jar", u.contentBaseURL+"/libs/neolib.jar", []byte("neo-lib"))
 	default:
 		u.t.Fatalf("unsupported loader %q", u.loader)
 	}
@@ -156,6 +162,13 @@ func (u *fakeModloaderUpstream) buildInstaller(mc, version, libPath, libURL stri
 }
 
 func (u *fakeModloaderUpstream) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	u.mu.Lock()
+	failAll := u.failAll
+	u.mu.Unlock()
+	if failAll {
+		http.Error(w, "upstream unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	if r.URL.Path == "/mc/game/version_manifest_v2.json" {
 		u.mu.Lock()
 		u.mojangHits++
@@ -226,14 +239,14 @@ func (u *fakeModloaderUpstream) serveFabric(w http.ResponseWriter, r *http.Reque
 			libs := []any{
 				map[string]any{
 					"name":   "net.fabricmc:intermediary:" + mc,
-					"url":    u.srv.URL + "/fabric/",
+					"url":    u.contentBaseURL + "/fabric/",
 					"sha1":   modloaderSHA1Hex(intermediary),
 					"sha256": modloaderSHA256Hex(intermediary),
 					"size":   len(intermediary),
 				},
 				map[string]any{
 					"name":   "net.fabricmc:fabric-loader:" + ver,
-					"url":    u.srv.URL + "/fabric/",
+					"url":    u.contentBaseURL + "/fabric/",
 					"sha1":   modloaderSHA1Hex(loaderJar),
 					"sha256": modloaderSHA256Hex(loaderJar),
 					"size":   len(loaderJar),
@@ -632,6 +645,9 @@ func TestModloaderSeedDownloadFailureIsRetried(t *testing.T) {
 	bucketDir := filepath.Join(tmpDir, "output")
 	cfg := newModloaderServiceConfig(t, upstream, tmpDir, []config.BucketConfig{localBucket("local", bucketDir)})
 	cfg.Mojang.MaxAttempts = 1
+	// This test is about retrying after an official 503. Keep it offline: no mirror
+	// candidate may be tried here (the mirror-fallback path has its own tests).
+	cfg.Packer.WebSeedMirrors = nil
 	svc, err := NewProviderService(cfg)
 	if err != nil {
 		t.Fatalf("NewProviderService: %v", err)

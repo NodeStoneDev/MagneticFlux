@@ -94,8 +94,10 @@ MagneticFlux 可以为 Fabric、Forge 与 NeoForge 各运行一个独立 Provide
   种子完全由上游 loader 元数据与 installer/profile 决定。
 * `modloader.*` 的六个上游地址均可覆写（默认官方源）；示例配置已包含默认值。
 * `packer.web_seed_mirrors` 采用挂载表语义：`from` 是子路径前缀，`to` 是镜像基地址列表，
-  `to: []` 明确屏蔽该前缀；同一 host 内 `from` 不可重复。该表只写入 NSCL，不写入种子，
-  修改镜像不会改变任何 InfoHash；未配置该表时会回退到旧 `packer.ns_mirrors` 的整路径挂载映射，
+  `to: []` 明确屏蔽该前缀；同一 host 内 `from` 不可重复。该表既写入 NSCL，也作为 Provider
+  自身取数时的回退镜像表（见「Provider 取数镜像回退」）。种子和发布的 URL 始终是官方源，
+  修改镜像不会改变任何 InfoHash；发布 NSCL 时若未配置该表，仍会回退到旧 `packer.ns_mirrors`
+  的整路径挂载映射，但 Provider 取数回退只使用 `web_seed_mirrors`，未配置时 HTTP 行为不变。
   推荐按示例显式配置 `web_seed_mirrors`。
 * 种子内有 3 类文件：installer/profile/library；Fabric 的 `intermediary` 与 `fabric-loader`
   jar 在 profile 中没有哈希，旧版 Forge/NeoForge 的部分 library 也缺少 SHA-256 或长度
@@ -169,6 +171,29 @@ cp .env.example .env          # 填 R2_/S3_ 凭据与 MF_UID/MF_GID；.env 已�
 * **`request_timeout` 只用于文档**。清单和版本 JSON 有明确的「总时长」语义，大文件没有。
 
 判据是「有没有进展」，不是「花了多久」：这正是 30 MB 的 jar 与 3 KB 的清单需要的不同规则。
+
+### Provider 取数镜像回退
+
+`packer.web_seed_mirrors` 除了发布进 NSCL 供客户端使用，也用于 Provider 自己向上游取数：
+
+* **官方优先**。配置了镜像的 URL 先请求官方源；官方成功时不会访问镜像。只有传输错误、超时、
+  可重试的 `408/429/5xx`、响应体错误或下载校验失败才会按挂载表顺序尝试镜像候选。官方明确的
+  永久性状态（如 `400/401/403/404/405/410/451`）保持权威，不会因为镜像存在而改写结果。
+* **候选按 NCP §3.5 挂载规则构造**。对规范化后的官方 URL 取 host 与子路径，在同一 host 的挂载项中
+  选择与子路径匹配且 `from` 最长的一项（`from == ""` 匹配全部，否则要求相等或以 `from/` 为前缀）；
+  `to: []` 不产生候选。基地址只展开 `$$`→`$`；仍含 `${PROVIDER_URL}`、`${MANIFEST_URL}` 等
+  模板变量的基地址会被跳过，因为 Provider 侧没有客户端变量上下文。镜像 URL 为「基地址 + 子路径
+  去掉 `from` 后的剩余部分」，并按 `to` 顺序去重。
+* **官方失败快速降级**。URL 有镜像候选时，官方尝试只对「等待响应头」设一个很短的预算
+  （默认 `3s`；一旦收到响应头即停止计时，不会截断正在接收的大文件正文）。失败后该 host 进入
+  短期降级（默认 `5m`），期间同一 host 的后续请求优先走镜像；冷却结束后重新尝试官方源。
+  镜像全部失败时仍会做一次最后一次官方尝试，避免慢但可用的官方源被永久绕过。
+* **下载仍逐候选校验**。`EnsureDownloaded` / `DownloadBatch` 对每个候选返回的正文都按
+  `ExpectedSize` / `ExpectedSHA1` 校验并在失败时清理临时文件；缓存路径、种子文件中的 URL、
+  发布内容与 InfoHash 都由官方 URL 决定，从官方或镜像取回同一份字节得到的结果完全一致。
+* **调用范围**。回退接入 `modloader.Client` 的文档/installer/缺失 facts 取数与 installer 探测，
+  以及 Download Engine 的文档、manifest、批量下载与 mod-loader 种子文件下载；错误信息会列出
+  尝试过的候选，便于排查。引擎与 mod-loader 客户端共享同一份 host 降级状态。
 
 ### 2. 启动容器
 

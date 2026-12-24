@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/NodeStoneDev/magneticflux/internal/fetchmirror"
 	"github.com/NodeStoneDev/magneticflux/internal/norm"
 )
 
@@ -48,6 +49,10 @@ type Client struct {
 	// uses three attempts; set it to one to disable retries.
 	MaxAttempts    int
 	RetryBaseDelay time.Duration
+	// FetchMirrors is the provider-side mirror mount table. When set, official
+	// URLs are tried first and mirror candidates are used only as a fallback.
+	// Nil preserves the historical official-only behavior.
+	FetchMirrors *fetchmirror.Table
 }
 
 // NewClient returns a Client with the supplied HTTP doer and defaults. A nil
@@ -162,51 +167,153 @@ func (c *Client) fetchBytes(ctx context.Context, rawURL string, maxBytes int64) 
 	if maxBytes <= 0 {
 		return nil, fmt.Errorf("GET %s: invalid byte limit %d", rawURL, maxBytes)
 	}
-	attempts := c.attempts()
-	for attempt := 0; attempt < attempts; attempt++ {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-		if err != nil {
-			return nil, fmt.Errorf("GET %s: %w", rawURL, err)
-		}
-		if c.UserAgent != "" {
-			req.Header.Set("User-Agent", c.UserAgent)
-		}
-		resp, err := doer.Do(req)
-		if err != nil {
-			if attempt+1 < attempts && ctx.Err() == nil {
-				if werr := sleepContext(ctx, c.retryDelay(attempt)); werr == nil {
-					continue
-				}
+	if c.FetchMirrors != nil && !c.FetchMirrors.Empty() {
+		if normalized, segments, normErr := norm.NormalizeURL(rawURL); normErr == nil {
+			if mirrors := c.FetchMirrors.Candidates(normalized, segments); len(mirrors) > 0 {
+				return c.fetchBytesWithFallback(ctx, doer, rawURL, segments[0], mirrors, maxBytes)
 			}
-			return nil, fmt.Errorf("GET %s: %w", rawURL, err)
 		}
-		if resp.StatusCode != http.StatusOK {
-			retryable := retryableStatus(resp.StatusCode)
-			statusErr := statusError(http.MethodGet, rawURL, resp)
-			resp.Body.Close()
-			if retryable && attempt+1 < attempts && ctx.Err() == nil {
-				if werr := sleepContext(ctx, c.retryDelay(attempt)); werr == nil {
-					continue
-				}
-			}
-			return nil, statusErr
-		}
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
-		resp.Body.Close()
-		if readErr != nil {
-			if attempt+1 < attempts && ctx.Err() == nil {
-				if werr := sleepContext(ctx, c.retryDelay(attempt)); werr == nil {
-					continue
-				}
-			}
-			return nil, fmt.Errorf("GET %s: read body: %w", rawURL, readErr)
-		}
-		if int64(len(body)) > maxBytes {
-			return nil, fmt.Errorf("GET %s: body exceeds %d bytes", rawURL, maxBytes)
-		}
-		return body, nil
 	}
-	return nil, fmt.Errorf("GET %s: request failed after %d attempts", rawURL, attempts)
+	body, _, err := c.fetchBytesCandidate(ctx, doer, rawURL, maxBytes, c.attempts(), 0)
+	return body, err
+}
+
+// fetchBytesAttempt performs one GET. retryable says the same URL may succeed
+// on a later attempt; fallback says a mirror may be able to serve the bytes.
+// The classifications match the historical retry loop when no mirrors exist:
+// transport, retryable status and body read failures retry the same URL, a
+// non-retryable status does not, and an oversized body does not.
+func (c *Client) fetchBytesAttempt(ctx context.Context, doer Doer, rawURL string, maxBytes int64, headerBudget time.Duration) (body []byte, retryable bool, fallback bool, err error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, false, false, fmt.Errorf("GET %s: %w", rawURL, err)
+	}
+	if c.UserAgent != "" {
+		req.Header.Set("User-Agent", c.UserAgent)
+	}
+	var resp *http.Response
+	if headerBudget > 0 {
+		resp, err = fetchmirror.DoWithBudget(ctx, doer, req, headerBudget)
+	} else {
+		resp, err = doer.Do(req)
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, false, false, fmt.Errorf("GET %s: %w", rawURL, err)
+		}
+		return nil, true, true, fmt.Errorf("GET %s: %w", rawURL, err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		retryable := retryableStatus(resp.StatusCode)
+		statusErr := statusError(http.MethodGet, rawURL, resp)
+		resp.Body.Close()
+		return nil, retryable, retryable, statusErr
+	}
+	data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	resp.Body.Close()
+	if readErr != nil {
+		if ctx.Err() != nil {
+			return nil, false, false, fmt.Errorf("GET %s: read body: %w", rawURL, readErr)
+		}
+		return nil, true, true, fmt.Errorf("GET %s: read body: %w", rawURL, readErr)
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, false, true, fmt.Errorf("GET %s: body exceeds %d bytes", rawURL, maxBytes)
+	}
+	return data, false, false, nil
+}
+
+// fetchBytesCandidate retries one candidate URL. It returns whether the final
+// error is eligible to trigger a mirror fallback.
+func (c *Client) fetchBytesCandidate(ctx context.Context, doer Doer, rawURL string, maxBytes int64, attempts int, headerBudget time.Duration) ([]byte, bool, error) {
+	if attempts <= 0 {
+		attempts = 1
+	}
+	var lastErr error
+	fallbackEligible := false
+	for attempt := 0; attempt < attempts; attempt++ {
+		body, retryable, fallback, err := c.fetchBytesAttempt(ctx, doer, rawURL, maxBytes, headerBudget)
+		if err == nil {
+			return body, false, nil
+		}
+		lastErr, fallbackEligible = err, fallback
+		if ctx.Err() != nil {
+			return nil, false, lastErr
+		}
+		if !retryable || attempt+1 >= attempts {
+			return nil, fallbackEligible, lastErr
+		}
+		if werr := sleepContext(ctx, c.retryDelay(attempt)); werr != nil {
+			return nil, false, lastErr
+		}
+	}
+	return nil, fallbackEligible, lastErr
+}
+
+// fetchBytesWithFallback keeps the official URL first. A successful official
+// request never touches a mirror. If the official attempt fails in a way that a
+// different origin might fix, mirrors are tried in mount order, and a final
+// official attempt (without the probe budget) is kept as a last resort so a
+// slow official host is not permanently unavailable when mirrors also fail.
+func (c *Client) fetchBytesWithFallback(ctx context.Context, doer Doer, rawURL, host string, mirrors []string, maxBytes int64) ([]byte, error) {
+	table := c.FetchMirrors
+	attempts := c.attempts()
+	var failures []string
+	addFailure := func(label string, err error) {
+		failures = append(failures, label+": "+err.Error())
+	}
+	allFailed := func() error {
+		return fmt.Errorf("GET %s failed on all candidates: %s", rawURL, strings.Join(failures, "; "))
+	}
+	tryOfficial := func(label string, n int, headerBudget time.Duration) ([]byte, bool, error) {
+		body, fallback, err := c.fetchBytesCandidate(ctx, doer, rawURL, maxBytes, n, headerBudget)
+		if err == nil {
+			table.RecordOfficialSuccess(host)
+			return body, true, nil
+		}
+		if ctx.Err() != nil {
+			return nil, true, ctx.Err()
+		}
+		addFailure(label, err)
+		if fallback {
+			table.RecordOfficialFailure(host)
+			return nil, false, nil
+		}
+		return nil, true, err
+	}
+	tryMirrors := func() ([]byte, bool, error) {
+		for _, mirrorURL := range mirrors {
+			body, _, err := c.fetchBytesCandidate(ctx, doer, mirrorURL, maxBytes, attempts, 0)
+			if err == nil {
+				return body, true, nil
+			}
+			if ctx.Err() != nil {
+				return nil, true, ctx.Err()
+			}
+			addFailure("mirror "+mirrorURL, err)
+		}
+		return nil, false, nil
+	}
+
+	if !table.MirrorFirst(host) {
+		if body, done, err := tryOfficial("official", 1, table.ProbeTimeout()); done {
+			return body, err
+		}
+		if body, done, err := tryMirrors(); done {
+			return body, err
+		}
+		if body, done, err := tryOfficial("official retry", 1, 0); done {
+			return body, err
+		}
+		return nil, allFailed()
+	}
+	if body, done, err := tryMirrors(); done {
+		return body, err
+	}
+	if body, done, err := tryOfficial("official retry", 1, 0); done {
+		return body, err
+	}
+	return nil, allFailed()
 }
 
 // InstallerExists probes an installer URL with a ranged GET. It returns false
@@ -216,51 +323,160 @@ func (c *Client) InstallerExists(ctx context.Context, rawURL string) (bool, erro
 	if err != nil {
 		return false, err
 	}
-	normalized, _, err := norm.NormalizeURL(rawURL)
+	normalized, segments, err := norm.NormalizeURL(rawURL)
 	if err != nil {
 		return false, err
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	attempts := c.attempts()
+	if c.FetchMirrors != nil && !c.FetchMirrors.Empty() {
+		if mirrors := c.FetchMirrors.Candidates(normalized, segments); len(mirrors) > 0 {
+			return c.installerExistsWithFallback(ctx, doer, normalized, segments[0], mirrors)
+		}
+	}
+	exists, _, _, err := c.probeCandidate(ctx, doer, normalized, c.attempts(), 0)
+	return exists, err
+}
+
+// probeCandidate performs a ranged existence probe. definitive is true when
+// the candidate answered 200/206/416 or 404/410, which is authoritative for
+// that candidate. fallback says a transport or retryable status failure makes
+// another candidate worth trying.
+func (c *Client) probeCandidate(ctx context.Context, doer Doer, rawURL string, attempts int, headerBudget time.Duration) (exists bool, definitive bool, fallback bool, err error) {
+	if attempts <= 0 {
+		attempts = 1
+	}
 	for attempt := 0; attempt < attempts; attempt++ {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, normalized, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 		if err != nil {
-			return false, fmt.Errorf("probe %s: %w", normalized, err)
+			return false, false, false, fmt.Errorf("probe %s: %w", rawURL, err)
 		}
 		req.Header.Set("Range", "bytes=0-0")
 		if c.UserAgent != "" {
 			req.Header.Set("User-Agent", c.UserAgent)
 		}
-		resp, err := doer.Do(req)
+		var resp *http.Response
+		if headerBudget > 0 {
+			resp, err = fetchmirror.DoWithBudget(ctx, doer, req, headerBudget)
+		} else {
+			resp, err = doer.Do(req)
+		}
 		if err != nil {
 			if attempt+1 < attempts && ctx.Err() == nil {
 				if werr := sleepContext(ctx, c.retryDelay(attempt)); werr == nil {
 					continue
 				}
 			}
-			return false, fmt.Errorf("probe %s: %w", normalized, err)
+			return false, false, ctx.Err() == nil, fmt.Errorf("probe %s: %w", rawURL, err)
 		}
 		switch resp.StatusCode {
 		case http.StatusOK, http.StatusPartialContent, http.StatusRequestedRangeNotSatisfiable:
 			resp.Body.Close()
-			return true, nil
+			return true, true, false, nil
 		case http.StatusNotFound, http.StatusGone:
 			resp.Body.Close()
-			return false, nil
+			return false, true, false, nil
 		}
 		retryable := retryableStatus(resp.StatusCode)
-		statusErr := statusError(http.MethodGet, normalized, resp)
+		statusErr := statusError(http.MethodGet, rawURL, resp)
 		resp.Body.Close()
 		if retryable && attempt+1 < attempts && ctx.Err() == nil {
 			if werr := sleepContext(ctx, c.retryDelay(attempt)); werr == nil {
 				continue
 			}
 		}
-		return false, statusErr
+		return false, false, retryable && ctx.Err() == nil, statusErr
 	}
-	return false, fmt.Errorf("probe %s: request failed after %d attempts", normalized, attempts)
+	return false, false, true, fmt.Errorf("probe %s: request failed after %d attempts", rawURL, attempts)
+}
+
+// installerExistsWithFallback applies the authoritative 404/410 rule per
+// candidate. An official 404/410 is final and never consults a mirror; a
+// transport or retryable status failure falls back to mirrors, where 404/410
+// is a definitive false and the remaining mirrors are still tried. Only when
+// every candidate fails without a definitive answer is an error returned.
+func (c *Client) installerExistsWithFallback(ctx context.Context, doer Doer, normalized, host string, mirrors []string) (bool, error) {
+	table := c.FetchMirrors
+	attempts := c.attempts()
+	var failures []string
+	addFailure := func(label string, err error) {
+		failures = append(failures, label+": "+err.Error())
+	}
+	allFailed := func() error {
+		return fmt.Errorf("probe %s failed on all candidates: %s", normalized, strings.Join(failures, "; "))
+	}
+	tryOfficial := func(label string, n int, headerBudget time.Duration) (bool, bool, error) {
+		exists, definitive, fallback, err := c.probeCandidate(ctx, doer, normalized, n, headerBudget)
+		if err == nil {
+			if definitive {
+				table.RecordOfficialSuccess(host)
+			}
+			return true, exists, nil
+		}
+		if ctx.Err() != nil {
+			return true, false, ctx.Err()
+		}
+		addFailure(label, err)
+		if fallback {
+			table.RecordOfficialFailure(host)
+			return false, false, nil
+		}
+		return true, false, err
+	}
+	tryMirrors := func() (found bool, sawDefinitiveFalse bool, err error) {
+		for _, mirrorURL := range mirrors {
+			exists, definitive, _, perr := c.probeCandidate(ctx, doer, mirrorURL, attempts, 0)
+			if perr == nil {
+				if definitive && exists {
+					return true, sawDefinitiveFalse, nil
+				}
+				if definitive {
+					sawDefinitiveFalse = true
+				}
+				continue
+			}
+			if ctx.Err() != nil {
+				return false, sawDefinitiveFalse, ctx.Err()
+			}
+			addFailure("mirror "+mirrorURL, perr)
+		}
+		return false, sawDefinitiveFalse, nil
+	}
+
+	if !table.MirrorFirst(host) {
+		if done, exists, err := tryOfficial("official", 1, table.ProbeTimeout()); done {
+			return exists, err
+		}
+		found, sawFalse, err := tryMirrors()
+		if err != nil {
+			return false, err
+		}
+		if found {
+			return true, nil
+		}
+		if sawFalse {
+			return false, nil
+		}
+		if done, exists, err := tryOfficial("official retry", 1, 0); done {
+			return exists, err
+		}
+		return false, allFailed()
+	}
+	found, sawFalse, err := tryMirrors()
+	if err != nil {
+		return false, err
+	}
+	if found {
+		return true, nil
+	}
+	if sawFalse {
+		return false, nil
+	}
+	if done, exists, err := tryOfficial("official retry", 1, 0); done {
+		return exists, err
+	}
+	return false, allFailed()
 }
 
 func runBounded[T any](ctx context.Context, workers int, items []T, fn func(context.Context, T) error) error {

@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/NodeStoneDev/magneticflux/internal/fetchmirror"
 	"github.com/NodeStoneDev/magneticflux/internal/norm"
 )
 
@@ -138,6 +139,9 @@ type Engine struct {
 	// deterministicClosure enables the ncp-pack-policy/1 input-closure rules. It is false for
 	// legacy (v0.10/v0.11) packaging so that those torrents remain byte-identical.
 	deterministicClosure bool
+	// fetchMirrors is the shared provider-side mirror mount table. Nil preserves the
+	// historical official-only HTTP behavior.
+	fetchMirrors *fetchmirror.Table
 }
 
 func NewEngine(cacheDir string, concurrency int, timeout time.Duration, maxFilesPerVer int) *Engine {
@@ -265,42 +269,160 @@ func (e *Engine) HTTPClient() *http.Client {
 	return e.client
 }
 
+// SetFetchMirrors wires the provider-side mirror fallback table. The service
+// passes the same Table instance it gives the mod-loader client so a host's
+// degradation state is shared. Nil disables fallback completely.
+func (e *Engine) SetFetchMirrors(table *fetchmirror.Table) {
+	e.fetchMirrors = table
+}
+
 // FetchRaw downloads a URL in memory (used for version_manifest_v2.json).
 func (e *Engine) FetchRaw(ctx context.Context, rawURL string) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if e.documentTimeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, e.documentTimeout)
 		defer cancel()
 	}
+	_, segments, mirrors := e.mirrorCandidates(rawURL)
+	if len(mirrors) == 0 {
+		body, _, err := e.fetchRawOnce(ctx, rawURL, 0)
+		return body, err
+	}
+	return e.fetchRawWithFallback(ctx, rawURL, segments[0], mirrors)
+}
+
+// mirrorCandidates returns the normalized URL's mirror candidates. It avoids
+// normalization entirely when no mirror table is configured.
+func (e *Engine) mirrorCandidates(rawURL string) (string, []string, []string) {
+	if e.fetchMirrors == nil || e.fetchMirrors.Empty() {
+		return "", nil, nil
+	}
+	normalized, segments, err := norm.NormalizeURL(rawURL)
+	if err != nil || len(segments) == 0 {
+		return "", nil, nil
+	}
+	mirrors := e.fetchMirrors.Candidates(normalized, segments)
+	if len(mirrors) == 0 {
+		return normalized, segments, nil
+	}
+	return normalized, segments, mirrors
+}
+
+// fetchRawOnce performs one in-memory GET. fallbackEligible is true for
+// transport/timeout errors, retryable HTTP statuses, and body errors that a
+// different origin might avoid. A non-retryable status is authoritative.
+func (e *Engine) fetchRawOnce(ctx context.Context, rawURL string, headerBudget time.Duration) ([]byte, bool, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	req.Header.Set("User-Agent", DefaultUserAgent)
 
-	resp, err := e.client.Do(req)
+	var resp *http.Response
+	if headerBudget > 0 {
+		resp, err = fetchmirror.DoWithBudget(ctx, e.client, req, headerBudget)
+	} else {
+		resp, err = e.client.Do(req)
+	}
 	if err != nil {
-		return nil, err
+		if ctx.Err() != nil {
+			return nil, false, err
+		}
+		return nil, true, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GET %s returned status %d", rawURL, resp.StatusCode)
+		err := fmt.Errorf("GET %s returned status %d", rawURL, resp.StatusCode)
+		return nil, retryableHTTPStatus(resp.StatusCode), err
 	}
 	if resp.ContentLength > MaxRawResponseBytes {
-		return nil, fmt.Errorf("GET %s refused: declared body size %d exceeds the %d byte limit",
+		return nil, true, fmt.Errorf("GET %s refused: declared body size %d exceeds the %d byte limit",
 			rawURL, resp.ContentLength, MaxRawResponseBytes)
 	}
 	// Never buffer an unbounded response: the upstream documents are untrusted input.
 	limited := io.LimitReader(resp.Body, MaxRawResponseBytes+1)
 	body, err := io.ReadAll(limited)
 	if err != nil {
-		return nil, err
+		if ctx.Err() != nil {
+			return nil, false, err
+		}
+		return nil, true, err
 	}
 	if len(body) > MaxRawResponseBytes {
-		return nil, fmt.Errorf("GET %s refused: body exceeds the %d byte limit", rawURL, MaxRawResponseBytes)
+		return nil, true, fmt.Errorf("GET %s refused: body exceeds the %d byte limit", rawURL, MaxRawResponseBytes)
 	}
-	return body, nil
+	return body, false, nil
+}
+
+func retryableHTTPStatus(code int) bool {
+	return code == http.StatusRequestTimeout || code == http.StatusTooManyRequests || code >= 500
+}
+
+// fetchRawWithFallback keeps the official URL first. Healthy official responses
+// never touch a mirror. Official failures that another origin could fix fall
+// back to mirrors in mount order; if every mirror fails, a final unbounded
+// official attempt keeps a slow official host usable.
+func (e *Engine) fetchRawWithFallback(ctx context.Context, rawURL, host string, mirrors []string) ([]byte, error) {
+	table := e.fetchMirrors
+	var failures []string
+	addFailure := func(label string, err error) {
+		failures = append(failures, label+": "+err.Error())
+	}
+	allFailed := func() error {
+		return fmt.Errorf("GET %s failed on all candidates: %s", rawURL, strings.Join(failures, "; "))
+	}
+	tryOfficial := func(label string, headerBudget time.Duration) ([]byte, bool, error) {
+		body, fallback, err := e.fetchRawOnce(ctx, rawURL, headerBudget)
+		if err == nil {
+			table.RecordOfficialSuccess(host)
+			return body, true, nil
+		}
+		if ctx.Err() != nil {
+			return nil, true, ctx.Err()
+		}
+		addFailure(label, err)
+		if fallback {
+			table.RecordOfficialFailure(host)
+			return nil, false, nil
+		}
+		return nil, true, err
+	}
+	tryMirrors := func() ([]byte, bool, error) {
+		for _, mirrorURL := range mirrors {
+			body, _, err := e.fetchRawOnce(ctx, mirrorURL, 0)
+			if err == nil {
+				return body, true, nil
+			}
+			if ctx.Err() != nil {
+				return nil, true, ctx.Err()
+			}
+			addFailure("mirror "+mirrorURL, err)
+		}
+		return nil, false, nil
+	}
+	if !table.MirrorFirst(host) {
+		if body, done, err := tryOfficial("official", table.ProbeTimeout()); done {
+			return body, err
+		}
+		if body, done, err := tryMirrors(); done {
+			return body, err
+		}
+		if body, done, err := tryOfficial("official retry", 0); done {
+			return body, err
+		}
+		return nil, allFailed()
+	}
+	if body, done, err := tryMirrors(); done {
+		return body, err
+	}
+	if body, done, err := tryOfficial("official retry", 0); done {
+		return body, err
+	}
+	return nil, allFailed()
 }
 
 // localSegment converts an unescaped URL path segment into a safe local filesystem name.
@@ -465,7 +587,98 @@ func (p *progressReader) Read(b []byte) (int, error) {
 	return n, err
 }
 
+// itemMirrorCandidates returns the mirror URLs for a download item. Empty when
+// no table is configured or the official URL has no mount entry.
+func (e *Engine) itemMirrorCandidates(item *DownloadItem) (string, []string) {
+	if e.fetchMirrors == nil || e.fetchMirrors.Empty() || item == nil || len(item.Segments) == 0 || item.NormalizedURL == "" {
+		return "", nil
+	}
+	mirrors := e.fetchMirrors.Candidates(item.NormalizedURL, item.Segments)
+	if len(mirrors) == 0 {
+		return "", nil
+	}
+	return item.Segments[0], mirrors
+}
+
 func (e *Engine) downloadOnce(ctx context.Context, item *DownloadItem) error {
+	host, mirrors := e.itemMirrorCandidates(item)
+	if len(mirrors) == 0 {
+		_, err := e.downloadCandidate(ctx, item, item.NormalizedURL, 0, "")
+		return err
+	}
+	return e.downloadOnceWithFallback(ctx, item, host, mirrors)
+}
+
+// downloadOnceWithFallback keeps the official URL first and only falls back to
+// mirrors for failures another origin could fix (transport, timeout, retryable
+// status, body or integrity errors). The item's cache path and file-tree
+// identity always remain those of the official URL; only the bytes come from a
+// mirror, and every candidate's bytes pass the same signature checks.
+func (e *Engine) downloadOnceWithFallback(ctx context.Context, item *DownloadItem, host string, mirrors []string) error {
+	table := e.fetchMirrors
+	var failures []string
+	addFailure := func(label string, err error) {
+		failures = append(failures, label+": "+err.Error())
+	}
+	allFailed := func() error {
+		return fmt.Errorf("download %s failed on all candidates: %s", item.NormalizedURL, strings.Join(failures, "; "))
+	}
+	tryOfficial := func(label string, headerBudget time.Duration, tmpSuffix string) (bool, error) {
+		fallback, err := e.downloadCandidate(ctx, item, item.NormalizedURL, headerBudget, tmpSuffix)
+		if err == nil {
+			table.RecordOfficialSuccess(host)
+			return true, nil
+		}
+		if ctx.Err() != nil {
+			return true, ctx.Err()
+		}
+		addFailure(label, err)
+		if fallback {
+			table.RecordOfficialFailure(host)
+			return false, nil
+		}
+		return true, err
+	}
+	tryMirrors := func() (bool, error) {
+		for i, mirrorURL := range mirrors {
+			_, err := e.downloadCandidate(ctx, item, mirrorURL, 0, fmt.Sprintf("m%d", i))
+			if err == nil {
+				return true, nil
+			}
+			if ctx.Err() != nil {
+				return true, ctx.Err()
+			}
+			addFailure("mirror "+mirrorURL, err)
+		}
+		return false, nil
+	}
+	if !table.MirrorFirst(host) {
+		if done, err := tryOfficial("official", table.ProbeTimeout(), "o"); done {
+			return err
+		}
+		if done, err := tryMirrors(); done {
+			return err
+		}
+		if done, err := tryOfficial("official retry", 0, "od"); done {
+			return err
+		}
+		return allFailed()
+	}
+	if done, err := tryMirrors(); done {
+		return err
+	}
+	if done, err := tryOfficial("official retry", 0, "od"); done {
+		return err
+	}
+	return allFailed()
+}
+
+// downloadCandidate attempts one URL into item.LocalPath. It returns
+// fallbackEligible=true for failures another origin might avoid; a permanent
+// HTTP status is returned wrapped in permanentError and is not fallback-eligible.
+// The header budget only bounds the wait for response headers when a mirror
+// exists, so a legitimate slow body is never cut by the probe timer.
+func (e *Engine) downloadCandidate(ctx context.Context, item *DownloadItem, rawURL string, headerBudget time.Duration, tmpSuffix string) (bool, error) {
 	stall := e.stallTimeout
 	if stall <= 0 {
 		stall = DefaultStallTimeout
@@ -481,33 +694,41 @@ func (e *Engine) downloadOnce(ctx context.Context, item *DownloadItem) error {
 	})
 	defer watchdog.Stop()
 
-	req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, item.NormalizedURL, nil)
+	req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	req.Header.Set("User-Agent", DefaultUserAgent)
 
-	resp, err := e.client.Do(req)
+	var resp *http.Response
+	if headerBudget > 0 {
+		resp, err = fetchmirror.DoWithBudget(attemptCtx, e.client, req, headerBudget)
+	} else {
+		resp, err = e.client.Do(req)
+	}
 	if err != nil {
 		if stalled.Load() {
-			return fmt.Errorf("%w: %s sent nothing for %s", errTransferStalled, item.NormalizedURL, stall)
+			return true, fmt.Errorf("%w: %s sent nothing for %s", errTransferStalled, rawURL, stall)
 		}
-		return err
+		return ctx.Err() == nil, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		err := fmt.Errorf("HTTP %d from %s", resp.StatusCode, item.NormalizedURL)
+		err := fmt.Errorf("HTTP %d from %s", resp.StatusCode, rawURL)
 		if permanentHTTPStatus(resp.StatusCode) {
-			return &permanentError{err}
+			return false, &permanentError{err}
 		}
-		return err
+		return ctx.Err() == nil, err
 	}
 
 	tmpPath := fmt.Sprintf("%s.tmp.%d", item.LocalPath, time.Now().UnixNano())
+	if tmpSuffix != "" {
+		tmpPath += "." + tmpSuffix
+	}
 	f, err := os.Create(tmpPath)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	h := sha1.New()
@@ -524,36 +745,36 @@ func (e *Engine) downloadOnce(ctx context.Context, item *DownloadItem) error {
 	if copyErr != nil {
 		_ = os.Remove(tmpPath)
 		if stalled.Load() {
-			return fmt.Errorf("%w: %s sent nothing for %s after %d bytes", errTransferStalled, item.NormalizedURL, stall, written)
+			return true, fmt.Errorf("%w: %s sent nothing for %s after %d bytes", errTransferStalled, rawURL, stall, written)
 		}
-		return copyErr
+		return ctx.Err() == nil, copyErr
 	}
 	if closeErr != nil {
 		_ = os.Remove(tmpPath)
-		return closeErr
+		return false, closeErr
 	}
 	if written > limit {
 		_ = os.Remove(tmpPath)
-		return fmt.Errorf("response for %s exceeded the %d byte limit", item.NormalizedURL, limit)
+		return true, fmt.Errorf("response for %s exceeded the %d byte limit", rawURL, limit)
 	}
 
 	if item.ExpectedSize > 0 && written != item.ExpectedSize {
 		_ = os.Remove(tmpPath)
-		return fmt.Errorf("size mismatch for %s: got %d, want %d", item.NormalizedURL, written, item.ExpectedSize)
+		return true, fmt.Errorf("size mismatch for %s: got %d, want %d", rawURL, written, item.ExpectedSize)
 	}
 	if item.ExpectedSHA1 != "" {
 		gotSHA1 := hex.EncodeToString(h.Sum(nil))
 		if !strings.EqualFold(gotSHA1, item.ExpectedSHA1) {
 			_ = os.Remove(tmpPath)
-			return fmt.Errorf("sha1 mismatch for %s: got %s, want %s", item.NormalizedURL, gotSHA1, item.ExpectedSHA1)
+			return true, fmt.Errorf("sha1 mismatch for %s: got %s, want %s", rawURL, gotSHA1, item.ExpectedSHA1)
 		}
 	}
 
 	if err := os.Rename(tmpPath, item.LocalPath); err != nil {
 		_ = os.Remove(tmpPath)
-		return err
+		return false, err
 	}
-	return nil
+	return false, nil
 }
 
 func isLocalFileValid(localPath, expectedSHA1 string, expectedSize int64) bool {

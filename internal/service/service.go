@@ -16,6 +16,7 @@ import (
 
 	"github.com/NodeStoneDev/magneticflux/internal/config"
 	"github.com/NodeStoneDev/magneticflux/internal/controlplane"
+	"github.com/NodeStoneDev/magneticflux/internal/fetchmirror"
 	"github.com/NodeStoneDev/magneticflux/internal/modloader"
 	"github.com/NodeStoneDev/magneticflux/internal/mojang"
 	"github.com/NodeStoneDev/magneticflux/internal/norm"
@@ -75,6 +76,12 @@ func NewProviderService(cfg *config.Config) (*ProviderService, error) {
 	if d, dErr := cfg.Mojang.ParsedStallTimeout(); dErr == nil {
 		engine.SetRetryPolicy(cfg.Mojang.MaxAttempts, d)
 	}
+	// The same mount table that is published into NSCL is also the provider's own
+	// fallback list. A single shared Table lets the engine and mod-loader client
+	// share per-host degradation state; empty configuration keeps HTTP behavior
+	// unchanged.
+	fetchMirrors := newFetchMirrorTable(cfg.Packer.WebSeedMirrors)
+	engine.SetFetchMirrors(fetchMirrors)
 
 	// In control-plane mode the Worker owns signing and pointers. The provider only reads the
 	// configured public key (to verify returned signatures) and never needs the private key.
@@ -129,6 +136,7 @@ func NewProviderService(cfg *config.Config) (*ProviderService, error) {
 		builders:  builders,
 		buckets:   buckets,
 	}
+	svc.modloader.FetchMirrors = fetchMirrors
 	// The v0.12 protocol activates ncp-pack-policy/1, including its input-closure and
 	// content-deduplication rules. Legacy-only deployments keep the engine's historical
 	// first-wins closure so their torrents stay byte-identical.
@@ -653,6 +661,24 @@ func (s *ProviderService) webSeedMirrors() map[string][]protocol.WebSeedMirror {
 		out[host] = []protocol.WebSeedMirror{{To: to}}
 	}
 	return out
+}
+
+// newFetchMirrorTable converts the validated configuration mount table into the
+// provider-side fallback table. The returned pointer is shared by the engine and
+// the mod-loader client so both observe the same host cooldowns.
+func newFetchMirrorTable(mirrors map[string][]config.MirrorConfig) *fetchmirror.Table {
+	if len(mirrors) == 0 {
+		return nil
+	}
+	hosts := make(map[string][]fetchmirror.Mount, len(mirrors))
+	for host, mounts := range mirrors {
+		converted := make([]fetchmirror.Mount, len(mounts))
+		for i, m := range mounts {
+			converted[i] = fetchmirror.Mount{From: m.From, To: append([]string(nil), m.To...)}
+		}
+		hosts[host] = converted
+	}
+	return fetchmirror.NewTable(hosts, fetchmirror.Options{})
 }
 
 // isValidTorrentBytes is a cheap sanity check on a cached torrent before it is re-published: a
