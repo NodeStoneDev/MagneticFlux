@@ -172,5 +172,11 @@ func TestLoadModloaderExampleConfigs(t *testing.T) {
 		if len(cfg.Mojang.Whitelist.AllowTypes) != 0 && !strings.Contains(strings.Join(cfg.Mojang.Whitelist.MajorVersions, ","), "1.21") {
 			t.Fatalf("%s unexpected whitelist %+v", name, cfg.Mojang.Whitelist)
 		}
+		if len(cfg.Packer.Trackers) != 1 || cfg.Packer.Trackers[0] != "https://tracker.nodest.one/announce" {
+			t.Fatalf("%s trackers = %v, want the deterministic spec tracker", name, cfg.Packer.Trackers)
+		}
+		if cfg.Packer.CreatedBy != "NodeStone Packer" {
+			t.Fatalf("%s created_by = %q, want NodeStone Packer", name, cfg.Packer.CreatedBy)
+		}
 	}
 }

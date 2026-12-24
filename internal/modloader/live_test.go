@@ -194,8 +194,8 @@ func TestLiveSeedClosures(t *testing.T) {
 		t.Errorf("Forge files = %d, want 59", len(forge.Files))
 	}
 	for _, f := range forge.Files {
-		if !f.SizeKnown || f.SHA1 == "" {
-			t.Errorf("Forge file missing sha1/size: %+v", f)
+		if !f.SizeKnown || f.SHA1 == "" || f.SHA256 == "" {
+			t.Errorf("Forge file missing sha1/sha256/size: %+v", f)
 		}
 	}
 	if total := verifyLiveDownloads(t, c, forge); total != 25293583 {
@@ -238,8 +238,8 @@ func TestLiveSeedClosures(t *testing.T) {
 		}
 		var sum int64
 		for _, f := range d.Files {
-			if !f.SizeKnown || f.SHA1 == "" {
-				t.Errorf("NeoForge %s file missing sha1/size: %+v", tc.version, f)
+			if !f.SizeKnown || f.SHA1 == "" || f.SHA256 == "" {
+				t.Errorf("NeoForge %s file missing sha1/sha256/size: %+v", tc.version, f)
 			}
 			sum += f.Size
 		}
@@ -254,9 +254,9 @@ func TestLiveSeedClosures(t *testing.T) {
 		t.Logf("NeoForge %s verified: %d files, %d bytes (all downloaded=%v)", tc.version, len(d.Files), sum, tc.verifyAll)
 	}
 
-	// Legacy Forge 1.5.2 / 7.8.1.738 (integrated-server era installer):
-	// model/probe the legacy path and verify every file downloads and every
-	// digest present in upstream metadata matches.
+	// Legacy Forge 1.5.2 / 7.8.1.738 (integrated-server era installer): all
+	// missing facts must be filled by FetchForgeSeed and every file must be
+	// downloadable and match the merged digest metadata.
 	forge152URL, err := joinURL(opts.ForgeMavenBase, "net", "minecraftforge", "forge", "1.5.2-7.8.1.738", "forge-1.5.2-7.8.1.738-installer.jar")
 	if err != nil {
 		t.Fatal(err)
@@ -271,8 +271,16 @@ func TestLiveSeedClosures(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(legacy.Files) != 23 {
-		t.Errorf("Forge 1.5.2 files = %d, want 23", len(legacy.Files))
+	// The raw installer closure has 23 files, but asm-all-4.1 appears under
+	// two URLs; once the Maven-Forge copy's SHA-1 is resolved it deduplicates
+	// against the libraries.minecraft.net copy, leaving 22 canonical files.
+	if len(legacy.Files) != 22 {
+		t.Errorf("Forge 1.5.2 files = %d, want 22", len(legacy.Files))
+	}
+	for _, f := range legacy.Files {
+		if !f.SizeKnown || f.SHA1 == "" || f.SHA256 == "" {
+			t.Errorf("Forge 1.5.2 file missing sha1/sha256/size: %+v", f)
+		}
 	}
 	total := verifyLiveDownloads(t, c, legacy)
 	t.Logf("Forge 1.5.2/7.8.1.738 verified: %d files, %d bytes downloaded", len(legacy.Files), total)

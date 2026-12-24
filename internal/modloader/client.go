@@ -400,38 +400,55 @@ func (c *Client) FetchFabricSeed(ctx context.Context, hot FabricHot) (SeedDescri
 	if err != nil {
 		return SeedDescriptor{}, err
 	}
+	return c.resolveMissingFacts(ctx, descriptor, "Fabric")
+}
+
+// resolveMissingFacts downloads artifacts whose size, SHA-1 or SHA-256 is
+// missing from installer/profile/library metadata, merges the computed facts
+// and reapplies the canonical file closure. Files that already carry all three
+// facts are left untouched and never downloaded; repeated URLs are fetched
+// once.
+func (c *Client) resolveMissingFacts(ctx context.Context, descriptor SeedDescriptor, loader string) (SeedDescriptor, error) {
 	files := descriptor.Files
-	missing := make([]int, 0)
+	missing := make(map[string][]int)
+	order := make([]string, 0)
 	for i := range files {
 		f := &files[i]
-		if !f.SizeKnown || f.SHA1 == "" || f.SHA256 == "" {
-			missing = append(missing, i)
+		if f.SizeKnown && f.SHA1 != "" && f.SHA256 != "" {
+			continue
 		}
+		if _, ok := missing[f.URL]; !ok {
+			order = append(order, f.URL)
+		}
+		missing[f.URL] = append(missing[f.URL], i)
 	}
-	if len(missing) != 0 {
-		err = runBounded(ctx, factFetchWorkers, missing, func(ctx context.Context, i int) error {
+	if len(order) == 0 {
+		return descriptor, nil
+	}
+	err := runBounded(ctx, factFetchWorkers, order, func(ctx context.Context, rawURL string) error {
+		data, err := c.fetchBytes(ctx, rawURL, c.fileLimit())
+		if err != nil {
+			return fmt.Errorf("fetch %s artifact %s: %w", loader, rawURL, err)
+		}
+		fetched := factsFromBytes(data)
+		for _, i := range missing[rawURL] {
 			file := &files[i]
-			data, err := c.fetchBytes(ctx, file.URL, c.fileLimit())
+			merged, err := mergeFacts(fileFacts(*file), fetched)
 			if err != nil {
-				return fmt.Errorf("fetch Fabric artifact %s: %w", file.URL, err)
-			}
-			facts := factsFromBytes(data)
-			merged, err := mergeFacts(fileFacts(*file), facts)
-			if err != nil {
-				return fmt.Errorf("verify Fabric artifact %s: %w", file.URL, err)
+				return fmt.Errorf("verify %s artifact %s: %w", loader, rawURL, err)
 			}
 			applyFacts(file, merged)
-			return nil
-		})
-		if err != nil {
-			return SeedDescriptor{}, err
 		}
-		files, err = canonicalFiles(files)
-		if err != nil {
-			return SeedDescriptor{}, fmt.Errorf("Fabric closure for %s/%s: %w", hot.Minecraft, hot.Version, err)
-		}
-		descriptor.Files = files
+		return nil
+	})
+	if err != nil {
+		return SeedDescriptor{}, err
 	}
+	files, err = canonicalFiles(files)
+	if err != nil {
+		return SeedDescriptor{}, fmt.Errorf("%s closure for %s/%s: %w", loader, descriptor.Minecraft, descriptor.Version, err)
+	}
+	descriptor.Files = files
 	return descriptor, nil
 }
 
@@ -502,7 +519,11 @@ func (c *Client) FetchForgeSeed(ctx context.Context, hot ForgeHot) (SeedDescript
 	if err != nil {
 		return SeedDescriptor{}, fmt.Errorf("fetch Forge installer for %s/%s: %w", hot.Minecraft, hot.Version, err)
 	}
-	return BuildForgeSeed(ForgeSeedInput{Hot: hot, Installer: installer}, c.Options.withDefaults())
+	descriptor, err := BuildForgeSeed(ForgeSeedInput{Hot: hot, Installer: installer}, c.Options.withDefaults())
+	if err != nil {
+		return SeedDescriptor{}, err
+	}
+	return c.resolveMissingFacts(ctx, descriptor, "Forge")
 }
 
 // FetchNeoForgeHot fetches NeoForge maven metadata and returns the hot lines
@@ -543,5 +564,9 @@ func (c *Client) FetchNeoForgeSeed(ctx context.Context, hot NeoForgeHot) (SeedDe
 		return SeedDescriptor{}, fmt.Errorf("fetch NeoForge installer for %s/%s: %w", hot.Minecraft, hot.Version, err)
 	}
 	hot.InstallerURL = installerURL
-	return BuildNeoForgeSeed(NeoForgeSeedInput{Hot: hot, Installer: installer}, opts)
+	descriptor, err := BuildNeoForgeSeed(NeoForgeSeedInput{Hot: hot, Installer: installer}, opts)
+	if err != nil {
+		return SeedDescriptor{}, err
+	}
+	return c.resolveMissingFacts(ctx, descriptor, "NeoForge")
 }

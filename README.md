@@ -98,7 +98,12 @@ MagneticFlux 可以为 Fabric、Forge 与 NeoForge 各运行一个独立 Provide
   修改镜像不会改变任何 InfoHash；未配置该表时会回退到旧 `packer.ns_mirrors` 的整路径挂载映射，
   推荐按示例显式配置 `web_seed_mirrors`。
 * 种子内有 3 类文件：installer/profile/library；Fabric 的 `intermediary` 与 `fabric-loader`
-  jar 在 profile 中没有哈希，由 Provider 下载后计算 SHA-1/SHA-256/长度再纳入描述。
+  jar 在 profile 中没有哈希，旧版 Forge/NeoForge 的部分 library 也缺少 SHA-256 或长度
+  （或只给出 Maven 坐标）。Provider 会在打包前按 URL 去重下载这些文件，计算
+  SHA-1/SHA-256/长度后再纳入种子描述；任一文件解析失败都会中止发布，不生成半成品。
+* v012 种子的 `created_by`、tracker 与创建时间由确定性打包规范固定，`packer.created_by`、
+  `packer.trackers` 不会影响生成的 InfoHash；全局默认 tracker 与示例配置均为规范值
+  `https://tracker.nodest.one/announce`。
 * 热门版本变化时旧种子被撤销（对应 torrent 对象由发布器按 NSCL 引用清理），旧版本转入长尾。
   状态保存在 `modloader_seeds`，缓存 torrent 的缺失、被改动或配置摘要变化都会触发重打。
 

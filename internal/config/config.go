@@ -304,7 +304,7 @@ func DefaultConfig() *Config {
 				"resources.download.minecraft.net": {"https://bmclapi2.bangbang93.com/assets"},
 			},
 			Trackers: []string{
-				"https://tracker.nodestone.io/announce",
+				"https://tracker.nodest.one/announce",
 			},
 		},
 		Minisign: MinisignConfig{

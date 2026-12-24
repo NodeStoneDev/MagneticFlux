@@ -50,6 +50,20 @@ func TestLoadExampleConfig(t *testing.T) {
 	if cfg.Mojang.Whitelist.MaxVersionsPerMajor != 0 {
 		t.Fatalf("max_versions_per_major = %d, want 0 (every matching version of the major group)", cfg.Mojang.Whitelist.MaxVersionsPerMajor)
 	}
+	if len(cfg.Packer.Trackers) != 1 || cfg.Packer.Trackers[0] != "https://tracker.nodest.one/announce" {
+		t.Fatalf("trackers = %v, want the deterministic spec tracker https://tracker.nodest.one/announce", cfg.Packer.Trackers)
+	}
+}
+
+func TestDefaultConfigUsesDeterministicTracker(t *testing.T) {
+	cfg := DefaultConfig()
+	want := "https://tracker.nodest.one/announce"
+	if len(cfg.Packer.Trackers) != 1 || cfg.Packer.Trackers[0] != want {
+		t.Fatalf("default trackers = %v, want [%s]", cfg.Packer.Trackers, want)
+	}
+	if strings.Contains(strings.Join(cfg.Packer.Trackers, ","), "tracker.nodestone.io") {
+		t.Fatalf("default trackers still contain the non-deterministic tracker: %v", cfg.Packer.Trackers)
+	}
 }
 
 func TestLoadControlPlaneExampleConfig(t *testing.T) {

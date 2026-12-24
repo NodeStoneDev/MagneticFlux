@@ -17,12 +17,12 @@
   },
   "packer": {
     "piece_length": 65536,
-    "created_by": "NodeStone Packer v2",
+    "created_by": "NodeStone Packer",
     "ns_schemes": [
       "https://"
     ],
     "trackers": [
-      "https://tracker.nodestone.io/announce"
+      "https://tracker.nodest.one/announce"
     ],
     "web_seed_mirrors": {
       "maven.neoforged.net": [

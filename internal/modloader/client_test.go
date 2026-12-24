@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -193,9 +194,22 @@ func TestFetchFabricHotAndSeedAgainstServer(t *testing.T) {
 	}
 }
 
+func rewriteTestDoer(t *testing.T, srv *httptest.Server, fromRaw string) Doer {
+	t.Helper()
+	from, err := url.Parse(fromRaw)
+	if err != nil {
+		t.Fatalf("parse rewrite source %q: %v", fromRaw, err)
+	}
+	to, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse rewrite target %q: %v", srv.URL, err)
+	}
+	return rewriteDoer{base: srv.Client(), from: from, to: to}
+}
+
 func forgeTestInstaller(t *testing.T, minecraft, version string) []byte {
 	t.Helper()
-	facts := ContentFacts{SHA1: sha1Value('a'), Size: 42, SizeKnown: true}
+	libFacts := factsFromBytes([]byte("forge-lib"))
 	profile := map[string]any{
 		"minecraft": minecraft,
 		"version":   minecraft + "-forge-" + version,
@@ -210,7 +224,19 @@ func forgeTestInstaller(t *testing.T, minecraft, version string) []byte {
 			map[string]any{
 				"name": "example:forge-lib:1",
 				"downloads": map[string]any{
-					"artifact": map[string]any{"path": "lib.jar", "url": "https://libs.example/lib.jar", "sha1": facts.SHA1, "size": facts.Size},
+					"artifact": map[string]any{"path": "lib.jar", "url": "https://libs.example/lib.jar", "sha1": libFacts.SHA1, "size": libFacts.Size},
+				},
+			},
+			map[string]any{
+				"name": "example:forge-complete:1",
+				"downloads": map[string]any{
+					"artifact": map[string]any{
+						"path":   "complete.jar",
+						"url":    "https://libs.example/complete.jar",
+						"sha1":   sha1Value('d'),
+						"sha256": sha256Value('e'),
+						"size":   7,
+					},
 				},
 			},
 		},
@@ -227,6 +253,7 @@ func forgeTestInstaller(t *testing.T, minecraft, version string) []byte {
 
 func neoTestInstaller(t *testing.T, minecraft, version string) []byte {
 	t.Helper()
+	libFacts := factsFromBytes([]byte("neo-lib"))
 	profile := map[string]any{
 		"minecraft": minecraft,
 		"version":   "neoforge-" + version,
@@ -241,7 +268,7 @@ func neoTestInstaller(t *testing.T, minecraft, version string) []byte {
 			map[string]any{
 				"name": "example:neo-lib:1",
 				"downloads": map[string]any{
-					"artifact": map[string]any{"path": "lib.jar", "url": "https://libs.example/neo.jar", "sha1": sha1Value('c'), "size": 84},
+					"artifact": map[string]any{"path": "lib.jar", "url": "https://libs.example/neo.jar", "sha1": libFacts.SHA1, "size": libFacts.Size},
 				},
 			},
 		},
@@ -259,8 +286,10 @@ func neoTestInstaller(t *testing.T, minecraft, version string) []byte {
 func TestFetchForgeHotAndSeedAgainstServer(t *testing.T) {
 	installer := forgeTestInstaller(t, "1.21.4", "54.1.22")
 	var (
-		mu     sync.Mutex
-		ranges = map[string][]string{}
+		mu              sync.Mutex
+		ranges          = map[string][]string{}
+		libFetches      int
+		completeFetches int
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -280,6 +309,16 @@ func TestFetchForgeHotAndSeedAgainstServer(t *testing.T) {
 			ranges[r.URL.Path] = append(ranges[r.URL.Path], r.Header.Get("Range"))
 			mu.Unlock()
 			w.WriteHeader(http.StatusNotFound)
+		case "/lib.jar":
+			mu.Lock()
+			libFetches++
+			mu.Unlock()
+			_, _ = w.Write([]byte("forge-lib"))
+		case "/complete.jar":
+			mu.Lock()
+			completeFetches++
+			mu.Unlock()
+			_, _ = w.Write([]byte("should-not-be-fetched"))
 		default:
 			http.NotFound(w, r)
 		}
@@ -290,7 +329,7 @@ func TestFetchForgeHotAndSeedAgainstServer(t *testing.T) {
 		ForgePromotionsURL: srv.URL + "/promos.json",
 		ForgeMavenBase:     srv.URL + "/forge/",
 	}
-	c := NewClient(srv.Client(), opts)
+	c := NewClient(rewriteTestDoer(t, srv, "https://libs.example/"), opts)
 	ctx := context.Background()
 
 	hots, err := c.FetchForgeHot(ctx)
@@ -310,8 +349,8 @@ func TestFetchForgeHotAndSeedAgainstServer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(d.Files) != 2 {
-		t.Fatalf("got %d files, want 2", len(d.Files))
+	if len(d.Files) != 3 {
+		t.Fatalf("got %d files, want 3", len(d.Files))
 	}
 	installerFile := descriptorFile(t, d, wantURL)
 	wantFacts := factsFromBytes(installer)
@@ -319,8 +358,13 @@ func TestFetchForgeHotAndSeedAgainstServer(t *testing.T) {
 		t.Fatalf("installer file = %+v", installerFile)
 	}
 	libFile := descriptorFile(t, d, "https://libs.example/lib.jar")
-	if libFile.SHA1 != sha1Value('a') || libFile.Size != 42 || !libFile.SizeKnown {
+	libFacts := factsFromBytes([]byte("forge-lib"))
+	if libFile.SHA1 != libFacts.SHA1 || libFile.SHA256 != libFacts.SHA256 || libFile.Size != libFacts.Size || !libFile.SizeKnown {
 		t.Fatalf("lib file = %+v", libFile)
+	}
+	completeFile := descriptorFile(t, d, "https://libs.example/complete.jar")
+	if completeFile.SHA1 != sha1Value('d') || completeFile.SHA256 != sha256Value('e') || completeFile.Size != 7 || !completeFile.SizeKnown {
+		t.Fatalf("complete file = %+v", completeFile)
 	}
 	if len(d.Sources) != 3 || d.Sources[0].Kind != SourceKindForgePromotions || d.Sources[1].Kind != SourceKindForgeMavenMetadata || d.Sources[2].Kind != SourceKindForgeInstaller {
 		t.Fatalf("sources = %+v", d.Sources)
@@ -328,14 +372,22 @@ func TestFetchForgeHotAndSeedAgainstServer(t *testing.T) {
 
 	mu.Lock()
 	seen := append([]string(nil), ranges["/forge/net/minecraftforge/forge/1.21.4-54.1.22/forge-1.21.4-54.1.22-installer.jar"]...)
+	gotLibFetches, gotCompleteFetches := libFetches, completeFetches
 	mu.Unlock()
 	if len(seen) < 2 || seen[0] != "bytes=0-0" {
 		t.Fatalf("installer probe ranges = %v, want first probe with bytes=0-0", seen)
+	}
+	if gotLibFetches != 1 || gotCompleteFetches != 0 {
+		t.Fatalf("artifact fetches: lib=%d complete=%d, want 1/0", gotLibFetches, gotCompleteFetches)
 	}
 }
 
 func TestFetchNeoForgeHotAndSeedAgainstServer(t *testing.T) {
 	installer := neoTestInstaller(t, "1.21.4", "21.4.161")
+	var (
+		mu         sync.Mutex
+		libFetches int
+	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/neoforge/net/neoforged/neoforge/maven-metadata.xml":
@@ -349,6 +401,11 @@ func TestFetchNeoForgeHotAndSeedAgainstServer(t *testing.T) {
 			w.Write(installer)
 		case "/neoforge/net/neoforged/neoforge/21.5.1-beta/neoforge-21.5.1-beta-installer.jar":
 			w.WriteHeader(http.StatusNotFound)
+		case "/neo.jar":
+			mu.Lock()
+			libFetches++
+			mu.Unlock()
+			_, _ = w.Write([]byte("neo-lib"))
 		default:
 			http.NotFound(w, r)
 		}
@@ -356,7 +413,7 @@ func TestFetchNeoForgeHotAndSeedAgainstServer(t *testing.T) {
 	defer srv.Close()
 
 	opts := Options{NeoForgeMavenBase: srv.URL + "/neoforge/"}
-	c := NewClient(srv.Client(), opts)
+	c := NewClient(rewriteTestDoer(t, srv, "https://libs.example/"), opts)
 	ctx := context.Background()
 	hots, err := c.FetchNeoForgeHot(ctx)
 	if err != nil {
@@ -382,11 +439,18 @@ func TestFetchNeoForgeHotAndSeedAgainstServer(t *testing.T) {
 		t.Fatalf("installer file = %+v", installerFile)
 	}
 	libFile := descriptorFile(t, d, "https://libs.example/neo.jar")
-	if libFile.SHA1 != sha1Value('c') || libFile.Size != 84 || !libFile.SizeKnown {
+	libFacts := factsFromBytes([]byte("neo-lib"))
+	if libFile.SHA1 != libFacts.SHA1 || libFile.SHA256 != libFacts.SHA256 || libFile.Size != libFacts.Size || !libFile.SizeKnown {
 		t.Fatalf("lib file = %+v", libFile)
 	}
 	if len(d.Sources) != 2 || d.Sources[0].Kind != SourceKindNeoForgeMavenMetadata || d.Sources[1].Kind != SourceKindNeoForgeInstaller {
 		t.Fatalf("sources = %+v", d.Sources)
+	}
+	mu.Lock()
+	gotLibFetches := libFetches
+	mu.Unlock()
+	if gotLibFetches != 1 {
+		t.Fatalf("artifact fetches = %d, want 1", gotLibFetches)
 	}
 }
 
