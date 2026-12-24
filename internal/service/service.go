@@ -525,16 +525,22 @@ func dedupeSortedStrings(values []string) []string {
 }
 
 // pruneStaleTorrents deletes `.torrent` objects in the shared `assets/torrents/` directory that are
-// not referenced by the manifest just published. It only ever touches that directory.
+// not referenced by any published manifest. It only ever touches that directory.
 //
 // Torrents are shared across namespaces and protocol versions, so the live set is the union over
-// every enabled protocol: a torrent still announced by one of them must survive.
+// every manifest currently stored in the bucket (`<protocol>/<namespace>/latest.json`) plus the
+// manifest just published. Scanning only this provider's own manifest is unsafe with multiple
+// providers sharing a bucket: whichever namespace publishes last would delete every other
+// namespace's torrents.
 //
 // v0.11 also publishes content-addressed side objects (`assets/nsci/<sha256>.json`,
 // `assets/files/<sha256>`). They are deliberately NOT pruned: an object's name is the hash of its
 // bytes, so a stale one can never be served for a fresh pointer, and deleting a hash an old
 // `latest.json` still references would break clients that cached that revision. Leaving them costs
 // a few hundred KB and keeps every published revision resolvable.
+//
+// The manifest scan is fail-closed: an unreadable or malformed manifest aborts pruning for the
+// bucket instead of risking deletion of a torrent that another namespace still announces.
 func (s *ProviderService) pruneStaleTorrents(buildCtx *protocol.BuildContext) {
 	live := make(map[string]bool, len(buildCtx.MajorTorrents))
 	for _, mt := range buildCtx.MajorTorrents {
@@ -546,13 +552,37 @@ func (s *ProviderService) pruneStaleTorrents(buildCtx *protocol.BuildContext) {
 	defer cancel()
 
 	for _, bp := range s.buckets {
+		sharedLive, manifestCount, err := publishedManifestTorrents(ctx, bp.Storage)
+		if err != nil {
+			log.Printf("[Prune] WARNING: bucket %q scan published manifests: %v; skipping torrent prune", bp.Config.Name, err)
+			continue
+		}
 		objects, err := bp.Storage.ListObjects(ctx, dir)
 		if err != nil {
 			log.Printf("[Prune] WARNING: bucket %q list %s: %v", bp.Config.Name, dir, err)
 			continue
 		}
+		var modified map[string]time.Time
+		if lister, ok := bp.Storage.(interface {
+			ListObjectsWithLastModified(context.Context, string) (map[string]time.Time, error)
+		}); ok {
+			modified, err = lister.ListObjectsWithLastModified(ctx, dir)
+			if err != nil {
+				log.Printf("[Prune] WARNING: bucket %q list times %s: %v; skipping torrent prune", bp.Config.Name, dir, err)
+				continue
+			}
+		}
 		for _, obj := range objects {
-			if !strings.HasSuffix(obj, ".torrent") || live[obj] {
+			if !strings.HasSuffix(obj, ".torrent") || live[obj] || sharedLive[obj] {
+				continue
+			}
+			// With several namespaces in one bucket, another provider may have just uploaded
+			// this torrent and not yet published the manifest that references it. Keep recently
+			// written objects for a grace period so a concurrent publish cannot have its
+			// torrents deleted before its pointer lands. Single-namespace buckets keep the
+			// immediate retirement semantics.
+			if modTime, ok := modified[obj]; ok && manifestCount > 1 && time.Since(modTime) < torrentPruneGrace {
+				log.Printf("[Prune] bucket %q kept recent torrent %s (modified %s ago)", bp.Config.Name, obj, time.Since(modTime).Round(time.Second))
 				continue
 			}
 			if err := bp.Storage.DeleteObject(ctx, obj); err != nil {
@@ -562,6 +592,49 @@ func (s *ProviderService) pruneStaleTorrents(buildCtx *protocol.BuildContext) {
 			log.Printf("[Prune] bucket %q removed retired torrent %s", bp.Config.Name, obj)
 		}
 	}
+}
+
+// torrentPruneGrace protects torrents uploaded moments ago by a provider that is still finishing
+// its manifest/sign/complete round trip. Torrents are shared across namespaces, so another
+// provider pruning concurrently must not treat those not-yet-announced uploads as stale.
+const torrentPruneGrace = time.Hour
+
+// publishedManifestTorrents returns every torrent object path referenced by a
+// `<protocol>/<namespace>/latest.json` manifest currently present in the bucket. The shared
+// `assets/torrents/` directory holds torrents for every namespace, so pruning must preserve the
+// union of all published manifests, not only the namespace that just published.
+func publishedManifestTorrents(ctx context.Context, storage publisher.TargetStorage) (map[string]bool, int, error) {
+	objects, err := storage.ListObjects(ctx, "")
+	if err != nil {
+		return nil, 0, err
+	}
+	live := make(map[string]bool)
+	manifestCount := 0
+	for _, obj := range objects {
+		if !strings.HasSuffix(obj, "/latest.json") {
+			continue
+		}
+		raw, err := storage.GetObject(ctx, obj)
+		if err != nil {
+			return nil, 0, fmt.Errorf("read manifest %s: %w", obj, err)
+		}
+		if raw == nil {
+			continue
+		}
+		manifestCount++
+		var manifest struct {
+			Assets struct {
+				Torrents map[string]json.RawMessage `json:"torrents"`
+			} `json:"assets"`
+		}
+		if err := json.Unmarshal(raw, &manifest); err != nil {
+			return nil, 0, fmt.Errorf("parse manifest %s: %w", obj, err)
+		}
+		for infoHash := range manifest.Assets.Torrents {
+			live[protocol.TorrentObjectPath(infoHash)] = true
+		}
+	}
+	return live, manifestCount, nil
 }
 
 // packerConfigDigest captures every setting that shapes the torrent bytes. trackers, ns-schemes,

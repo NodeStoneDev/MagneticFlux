@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/NodeStoneDev/magneticflux/internal/config"
 )
@@ -18,6 +19,14 @@ import (
 func sha1HexBytes(b []byte) string {
 	sum := sha1.Sum(b)
 	return hex.EncodeToString(sum[:])
+}
+
+func backdate(t *testing.T, path string, age time.Duration) {
+	t.Helper()
+	old := time.Now().Add(-age)
+	if err := os.Chtimes(path, old, old); err != nil {
+		t.Fatalf("backdate %s: %v", path, err)
+	}
 }
 
 // newTinyUpstream serves the smallest possible Mojang layout: one release, one client jar and one
@@ -321,6 +330,7 @@ func TestStaleTorrentsArePruned(t *testing.T) {
 	if err := os.WriteFile(stale, []byte("d4:infoe"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	backdate(t, stale, 2*time.Hour)
 
 	if _, _, err := svc.SyncOnce(context.Background(), true); err != nil {
 		t.Fatalf("forced cycle: %v", err)
@@ -333,5 +343,103 @@ func TestStaleTorrentsArePruned(t *testing.T) {
 		if _, statErr := os.Stat(keep); statErr != nil {
 			t.Fatalf("live torrent %s must survive pruning: %v", keep, statErr)
 		}
+	}
+}
+
+// With several namespaces sharing one bucket, pruning after publishing one namespace must keep
+// the torrents another namespace's latest.json still announces.
+func TestStaleTorrentsPrunePreservesOtherNamespaceManifests(t *testing.T) {
+	srv := newTinyUpstream(t)
+	tmpDir := t.TempDir()
+	outDir := filepath.Join(tmpDir, "output", "local")
+
+	cfg := tinyConfig(t, tmpDir, srv.URL+"/mc/game/version_manifest_v2.json", []config.BucketConfig{
+		{Name: "local", Type: "local", Enabled: true, LocalDir: outDir, PublicBaseURL: "https://cdn.example.com"},
+	})
+	svc, err := NewProviderService(cfg)
+	if err != nil {
+		t.Fatalf("new provider service: %v", err)
+	}
+	svc.SetAllowPrivateEgress(true)
+	if _, _, err := svc.SyncOnce(context.Background(), false); err != nil {
+		t.Fatalf("first cycle: %v", err)
+	}
+
+	otherHash := strings.Repeat("a", 64)
+	otherTorrent := filepath.Join(outDir, "assets", "torrents", otherHash+".torrent")
+	if err := os.MkdirAll(filepath.Dir(otherTorrent), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(otherTorrent, []byte("d4:infoe"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	otherManifest := filepath.Join(outDir, "v012", "modloader_fabric", "latest.json")
+	if err := os.MkdirAll(filepath.Dir(otherManifest), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	manifest := fmt.Sprintf(`{"filetype":"nscl/v0.12","assets":{"torrents":{"%s":{"delivery":{"url":["https://cdn.example.com/assets/torrents/%s.torrent"]}}}}}`, otherHash, otherHash)
+	if err := os.WriteFile(otherManifest, []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stale := filepath.Join(outDir, "assets", "torrents", strings.Repeat("0", 64)+".torrent")
+	if err := os.WriteFile(stale, []byte("d4:infoe"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	backdate(t, stale, 2*time.Hour)
+	freshOrphan := filepath.Join(outDir, "assets", "torrents", strings.Repeat("c", 64)+".torrent")
+	if err := os.WriteFile(freshOrphan, []byte("d4:infoe"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, err := svc.SyncOnce(context.Background(), true); err != nil {
+		t.Fatalf("forced cycle: %v", err)
+	}
+
+	if _, statErr := os.Stat(otherTorrent); statErr != nil {
+		t.Fatalf("torrent referenced by another namespace slipped past prune: %v", statErr)
+	}
+	if _, statErr := os.Stat(stale); !os.IsNotExist(statErr) {
+		t.Fatalf("stale torrent %s should have been pruned (stat err = %v)", stale, statErr)
+	}
+	if _, statErr := os.Stat(freshOrphan); statErr != nil {
+		t.Fatalf("fresh torrent uploaded by a concurrent publisher must survive the prune grace period: %v", statErr)
+	}
+}
+
+// An unreadable or malformed manifest must make pruning fail closed instead of deleting torrents
+// that a namespace might still reference.
+func TestStaleTorrentsPruneSkipsBucketOnManifestScanError(t *testing.T) {
+	srv := newTinyUpstream(t)
+	tmpDir := t.TempDir()
+	outDir := filepath.Join(tmpDir, "output", "local")
+
+	cfg := tinyConfig(t, tmpDir, srv.URL+"/mc/game/version_manifest_v2.json", []config.BucketConfig{
+		{Name: "local", Type: "local", Enabled: true, LocalDir: outDir, PublicBaseURL: "https://cdn.example.com"},
+	})
+	svc, err := NewProviderService(cfg)
+	if err != nil {
+		t.Fatalf("new provider service: %v", err)
+	}
+	svc.SetAllowPrivateEgress(true)
+	if _, _, err := svc.SyncOnce(context.Background(), false); err != nil {
+		t.Fatalf("first cycle: %v", err)
+	}
+	brokenManifest := filepath.Join(outDir, "v012", "broken", "latest.json")
+	if err := os.MkdirAll(filepath.Dir(brokenManifest), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(brokenManifest, []byte("{not-json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stale := filepath.Join(outDir, "assets", "torrents", strings.Repeat("f", 64)+".torrent")
+	if err := os.WriteFile(stale, []byte("d4:infoe"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	backdate(t, stale, 2*time.Hour)
+	if _, _, err := svc.SyncOnce(context.Background(), true); err != nil {
+		t.Fatalf("forced cycle: %v", err)
+	}
+	if _, statErr := os.Stat(stale); statErr != nil {
+		t.Fatalf("prune must be skipped when a manifest cannot be parsed: %v", statErr)
 	}
 }

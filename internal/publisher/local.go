@@ -107,3 +107,36 @@ func (l *LocalStorage) ListObjects(_ context.Context, relPrefix string) ([]strin
 	sort.Strings(out)
 	return out, nil
 }
+
+// ListObjectsWithLastModified returns every regular file under relPrefix with its modification
+// time. Pruning uses this to protect freshly uploaded torrents while another provider is still
+// publishing its manifest.
+func (l *LocalStorage) ListObjectsWithLastModified(_ context.Context, relPrefix string) (map[string]time.Time, error) {
+	root := filepath.Join(l.rootDir, filepath.FromSlash(relPrefix))
+	out := make(map[string]time.Time)
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if os.IsNotExist(err) {
+				return fs.SkipAll
+			}
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel, relErr := filepath.Rel(l.rootDir, p)
+		if relErr != nil {
+			return relErr
+		}
+		info, infoErr := d.Info()
+		if infoErr != nil {
+			return infoErr
+		}
+		out[filepath.ToSlash(rel)] = info.ModTime()
+		return nil
+	})
+	if err != nil && !os.IsNotExist(err) {
+		return nil, fmt.Errorf("list %s: %w", root, err)
+	}
+	return out, nil
+}

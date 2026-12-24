@@ -219,20 +219,23 @@ type listBucketResult struct {
 	IsTruncated           bool   `xml:"IsTruncated"`
 	NextContinuationToken string `xml:"NextContinuationToken"`
 	Contents              []struct {
-		Key string `xml:"Key"`
+		Key          string    `xml:"Key"`
+		LastModified time.Time `xml:"LastModified"`
 	} `xml:"Contents"`
 }
 
-// ListObjects returns every object whose key starts with relPrefix. Keys are returned relative to
-// the bucket storage root, i.e. with the configured key prefix stripped, so callers can compare
-// them directly against the relative paths they write.
-func (s *S3Storage) ListObjects(ctx context.Context, relPrefix string) ([]string, error) {
+type listedObject struct {
+	key          string
+	lastModified time.Time
+}
+
+func (s *S3Storage) listObjectsWithTimes(ctx context.Context, relPrefix string) ([]listedObject, error) {
 	objPrefix := strings.TrimLeft(relPrefix, "/")
 	if s.prefix != "" {
 		objPrefix = s.prefix + "/" + objPrefix
 	}
 
-	var out []string
+	var out []listedObject
 	token := ""
 	for {
 		reqURL, canonicalURI, hostHeader, err := s.buildListURL(objPrefix, token)
@@ -271,14 +274,44 @@ func (s *S3Storage) ListObjects(ctx context.Context, relPrefix string) ([]string
 				}
 				key = strings.TrimPrefix(key, s.prefix+"/")
 			}
-			out = append(out, key)
+			out = append(out, listedObject{key: key, lastModified: obj.LastModified})
 		}
 		if !parsed.IsTruncated || parsed.NextContinuationToken == "" {
 			break
 		}
 		token = parsed.NextContinuationToken
 	}
-	sort.Strings(out)
+	sort.Slice(out, func(i, j int) bool { return out[i].key < out[j].key })
+	return out, nil
+}
+
+// ListObjects returns every object whose key starts with relPrefix. Keys are returned relative to
+// the bucket storage root, i.e. with the configured key prefix stripped, so callers can compare
+// them directly against the relative paths they write.
+func (s *S3Storage) ListObjects(ctx context.Context, relPrefix string) ([]string, error) {
+	objects, err := s.listObjectsWithTimes(ctx, relPrefix)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(objects))
+	for _, obj := range objects {
+		out = append(out, obj.key)
+	}
+	return out, nil
+}
+
+// ListObjectsWithLastModified returns every object under relPrefix with its S3 LastModified time.
+// Pruning uses this to protect freshly uploaded torrents while another provider is still publishing
+// its manifest.
+func (s *S3Storage) ListObjectsWithLastModified(ctx context.Context, relPrefix string) (map[string]time.Time, error) {
+	objects, err := s.listObjectsWithTimes(ctx, relPrefix)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]time.Time, len(objects))
+	for _, obj := range objects {
+		out[obj.key] = obj.lastModified
+	}
 	return out, nil
 }
 
